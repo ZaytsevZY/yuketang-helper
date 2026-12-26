@@ -15,6 +15,7 @@ import {
   type UserProfile,
 } from '@ykt/contracts';
 import {
+  YuketangApiError,
   normalizeTimestamp,
   type ActiveLesson,
   type BrowserArchivedPresentationObservation,
@@ -244,7 +245,12 @@ export class ActiveLessonService {
       await this.client.submit(environment, problem.lessonId, plan);
       return plan.route;
     } catch (error) {
-      if (retried || !this.#isTokenExpiredError(error)) {
+      // Only an explicit rejection can justify replaying a submission.
+      if (
+        retried ||
+        !(error instanceof YuketangApiError) ||
+        error.code !== 50004
+      ) {
         throw error;
       }
       try {
@@ -286,13 +292,6 @@ export class ActiveLessonService {
         true,
       );
     }
-  }
-
-  #isTokenExpiredError(error: unknown): boolean {
-    if (error instanceof Error) {
-      return error.message.includes('code 50004');
-    }
-    return false;
   }
 
   getSimulation(): ClassroomSimulationState {

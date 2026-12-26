@@ -25,6 +25,7 @@ import {
   LessonWebSocketManager,
   type LessonSocketFactory,
 } from './lesson-websocket.js';
+import { confirmsRetry } from './submission-receipt.js';
 import { SessionManager } from './session-manager.js';
 import type {
   ActiveHttpRequest,
@@ -35,6 +36,15 @@ import type {
   CheckinResult,
   SessionCredentialSource,
 } from './types.js';
+
+export class YuketangApiError extends Error {
+  constructor(
+    readonly code: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
 
 export interface ActiveSubmissionPlan {
   route: 'answer' | 'retry';
@@ -375,20 +385,7 @@ export class YuketangActiveClient {
 }
 
 function assertRetryAccepted(body: unknown, payload: unknown): void {
-  const expectedIds = retryProblemIds(payload);
-  const data =
-    typeof body === 'object' && body !== null
-      ? (body as Record<string, unknown>).data
-      : null;
-  const success =
-    typeof data === 'object' && data !== null
-      ? (data as Record<string, unknown>).success
-      : null;
-  const successIds = Array.isArray(success) ? success.map(String) : [];
-  if (
-    expectedIds.length === 0 ||
-    expectedIds.some((id) => !successIds.includes(id))
-  ) {
+  if (!confirmsRetry(body, retryProblemIds(payload))) {
     throw new Error('雨课堂服务端未确认补交成功。');
   }
 }
@@ -425,7 +422,8 @@ function assertSuccess(
       const explanation = message
         ? ` ${sanitizeText(message).slice(0, 500)}`
         : ' 服务器未提供错误说明。';
-      throw new Error(
+      throw new YuketangApiError(
+        code,
         `Yuketang request failed with code ${code}. [${request.method} ${endpoint}; HTTP ${response.status}]${explanation}`,
       );
     }

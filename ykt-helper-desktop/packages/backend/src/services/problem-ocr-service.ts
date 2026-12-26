@@ -113,7 +113,7 @@ export class ProblemOcrService {
 
   async text(
     problem: ProblemContext,
-    expected?: Pick<OcrRecipe, 'profileId' | 'model'>,
+    expected?: OcrRecipe,
     retryFailed = false,
   ): Promise<string | null> {
     const task = await this.ensure(problem, true, expected, retryFailed).catch(
@@ -171,7 +171,7 @@ export class ProblemOcrService {
   private async ensure(
     problem: ProblemContext,
     priority: boolean,
-    expected?: Pick<OcrRecipe, 'profileId' | 'model'>,
+    expected?: OcrRecipe,
     retryFailed = false,
   ): Promise<Task | null> {
     if (!this.#running) return null;
@@ -204,7 +204,8 @@ export class ProblemOcrService {
     if (
       expected &&
       (recipe.profileId !== expected.profileId ||
-        recipe.model !== expected.model)
+        recipe.model !== expected.model ||
+        recipe.identity !== expected.identity)
     )
       return null;
     const key = `problem-ocr:v1:${digest(JSON.stringify([stableImage(imageUrl), recipe.identity]))}`;

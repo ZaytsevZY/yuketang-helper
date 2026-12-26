@@ -125,7 +125,7 @@ async function setup(
       },
     }),
   });
-  return { runtime, calls, prepareOcrImage };
+  return { runtime, calls, prepareOcrImage, provider };
 }
 
 it('rejects a problem resolved from the wrong classroom before generation', async () => {
@@ -144,6 +144,92 @@ it('rejects a problem resolved from the wrong classroom before generation', asyn
 });
 
 describe('OCR classroom to AI prompt workflow', () => {
+  it('rejects a late model refresh without restoring a deleted endpoint over its replacement', async () => {
+    const { runtime, provider } = await setup();
+    const discovery = Promise.withResolvers<readonly AiModelInfo[]>();
+    try {
+      const f = runtime.facade;
+      const [old] = await f.listAiProfiles();
+      const started = Promise.withResolvers<void>();
+      vi.spyOn(provider, 'discoverModels').mockImplementationOnce(() => {
+        started.resolve();
+        return discovery.promise;
+      });
+      const pending = f.refreshAiProfile(old!.id);
+      await started.promise;
+      await f.deleteAiProfile(old!.id);
+      const [replacement] = await f.connectAiProfile({
+        providerId: provider.id,
+        baseUrl: 'https://replacement.example/v1',
+        apiKey: 'replacement-fixture',
+      });
+      expect(replacement!.id).toBe(old!.id);
+      discovery.resolve(old!.models);
+      await expect(pending).rejects.toThrow('已切换');
+      expect(await f.listAiProfiles()).toEqual([replacement]);
+    } finally {
+      discovery.resolve([]);
+      await runtime.stop();
+    }
+  });
+  it.each(['queued OCR', 'slide analysis'])(
+    'stops %s if the profile ID is reused at another service during image preparation',
+    async (kind) => {
+      const { runtime, calls, prepareOcrImage } = await setup(
+        false,
+        undefined,
+        false,
+      );
+      const { facade } = runtime;
+      try {
+        const [original] = await facade.listAiProfiles();
+        const replace = vi.fn(async () => {
+          await facade.deleteAiProfile(original!.id);
+          const [next] = await facade.connectAiProfile({
+            providerId: original!.providerId,
+            baseUrl: 'https://replacement.example/v1',
+            apiKey: 'fixture-replacement',
+          });
+          await facade.updateAiProfileSelection({
+            id: next!.id,
+            model: original!.model,
+            visionModel: original!.visionModel,
+            ocrModel: original!.ocrModel,
+            translationModel: original!.translationModel,
+            temperature: null,
+          });
+          return 'data:image/png;base64,aW1hZ2U=';
+        });
+        prepareOcrImage.mockImplementationOnce(replace);
+        const problem = await facade.getProblem('problem');
+        if (kind === 'queued OCR') {
+          expect(await runtime.problemOcr.text(problem)).toBeNull();
+        } else {
+          const result = await facade.generateAnswerProposal({
+            problemId: 'problem',
+          });
+          expect(result.status).toBe('failed');
+        }
+        expect(replace).toHaveBeenCalledTimes(1);
+        expect(await facade.listAiProfiles()).toMatchObject([
+          {
+            id: original!.id,
+            baseUrl: 'https://replacement.example/v1',
+            ocrModel: original!.ocrModel,
+          },
+        ]);
+        expect(calls).toHaveLength(0);
+
+        // A fresh request against the replacement must still succeed.
+        expect(await runtime.problemOcr.text(problem)).toContain('图中题目');
+        expect(calls).toHaveLength(1);
+        expect(calls[0]!.baseUrl).toBe('https://replacement.example/v1');
+      } finally {
+        await runtime.stop();
+      }
+    },
+  );
+
   it('does not start background recognition without opt-in', async () => {
     const { runtime, calls, prepareOcrImage } = await setup(
       false,

@@ -33,6 +33,32 @@ import {
   type ProblemOcrService,
 } from './problem-ocr-service.js';
 
+function sameEndpoint(left: AiProfileConfig, right: AiProfileConfig) {
+  return (
+    left.id === right.id &&
+    left.providerId === right.providerId &&
+    left.baseUrl === right.baseUrl
+  );
+}
+
+function selectedOcrModel(profile: AiProfileConfig) {
+  return profile.ocrModel || profile.visionModel || profile.model;
+}
+
+function recipeFor(profile: AiProfileConfig): OcrRecipe {
+  const model = selectedOcrModel(profile);
+  return {
+    profileId: profile.id,
+    model,
+    identity: JSON.stringify([
+      profile.id,
+      profile.providerId,
+      profile.baseUrl,
+      model,
+    ]),
+  };
+}
+
 export class AiService {
   readonly #sessions = new LlmSessionManager();
 
@@ -88,19 +114,24 @@ export class AiService {
   }
 
   async refreshProfile(id: string): Promise<readonly AiProfileView[]> {
-    const profiles = await this.profiles();
-    const existing = requireProfile(profiles, id);
-    const apiKey = await this.requireCredential(id);
+    const existing = requireProfile(await this.profiles(), id);
+    const apiKey = await this.requireCredential(existing);
     const models = await this.provider(existing.providerId).discoverModels({
       baseUrl: existing.baseUrl,
       apiKey,
     });
+    // A slow discovery response must not restore a deleted service over a
+    // replacement that now owns the same credential slot.
+    const { aiProfiles: profiles } = await this.storage.getSettings();
+    const current = validateStoredProfile(requireProfile(profiles, id));
+    if (!sameEndpoint(current, existing))
+      throw new Error('AI 服务已切换，请重新刷新模型。');
     const profile = profileFromDiscovery(
       id,
       existing.providerId,
       existing.baseUrl,
       models,
-      existing,
+      current,
     );
     await this.storage.updateSettings({
       aiProfiles: profiles.map((item) => (item.id === id ? profile : item)),
@@ -251,10 +282,7 @@ export class AiService {
       if (allowOcr && textWithOcr && !images.length && !reuseTranscript) {
         const text = await this.problemOcr?.text(
           problem,
-          {
-            profileId: profile.id,
-            model: profile.ocrModel,
-          },
+          recipeFor(profile),
           !input.automatic,
         );
         this.#sessions.assertCurrent(turn);
@@ -278,7 +306,9 @@ export class AiService {
             ...[...new Set([image, ...images])].slice(0, 6),
           );
           contextSources.push('problem-slide:' + problem.slideId);
-          const cached = allowOcr ? await this.problemOcr?.text(problem) : null;
+          const cached = allowOcr
+            ? await this.problemOcr?.text(problem, recipeFor(profile))
+            : null;
           if (cached) {
             recognized.push(cached);
             contextSources.push('problem-ocr:' + problem.id);
@@ -352,7 +382,7 @@ export class AiService {
       model = hasImageMessages(turn.messages)
         ? profile.visionModel || profile.model
         : profile.model;
-      const apiKey = await this.requireCredential(profile.id);
+      const apiKey = await this.requireCredential(profile);
       this.#sessions.assertCurrent(turn);
       const rawText = await this.provider(profile.providerId).complete({
         baseUrl: profile.baseUrl,
@@ -491,14 +521,16 @@ export class AiService {
     signal?: AbortSignal,
     expected?: OcrRecipe,
   ): Promise<GeneratedTextResult> {
-    const apiKey = await this.requireCredential(profile.id);
-    signal?.throwIfAborted();
-    const model = profile.ocrModel || profile.visionModel || profile.model;
+    const { model, identity } = recipeFor(profile);
     if (
       expected &&
-      (expected.profileId !== profile.id || expected.model !== model)
+      (expected.profileId !== profile.id ||
+        expected.model !== model ||
+        expected.identity !== identity)
     )
       throw new Error('OCR 模型配置已改变。');
+    const apiKey = await this.requireCredential(profile, model);
+    signal?.throwIfAborted();
     const text = await this.provider(profile.providerId).complete({
       baseUrl: profile.baseUrl,
       apiKey,
@@ -536,18 +568,10 @@ export class AiService {
       profiles[0];
     if (!profile || !(await this.secrets.get(credentialKey(profile.id))))
       return null;
-    const model = profile.ocrModel || profile.visionModel || profile.model;
-    if (!supportsAutomaticImages(profile, model)) return 'unsupported';
-    return {
-      profileId: profile.id,
-      model,
-      identity: JSON.stringify([
-        profile.id,
-        profile.providerId,
-        profile.baseUrl,
-        model,
-      ]),
-    };
+    const recipe = recipeFor(profile);
+    return supportsAutomaticImages(profile, recipe.model)
+      ? recipe
+      : 'unsupported';
   }
 
   async translateText(input: TranslateTextInput): Promise<GeneratedTextResult> {
@@ -556,7 +580,7 @@ export class AiService {
     if (!source) throw new Error('没有可翻译的文字。');
     if (!target) throw new Error('翻译目标语言不能为空。');
     const profile = await this.activeProfile();
-    const apiKey = await this.requireCredential(profile.id);
+    const apiKey = await this.requireCredential(profile);
     const model = profile.translationModel || profile.model;
     const text = await this.provider(profile.providerId).complete({
       baseUrl: profile.baseUrl,
@@ -630,10 +654,28 @@ export class AiService {
     };
   }
 
-  private async requireCredential(id: string): Promise<string> {
-    const value = await this.secrets.get(credentialKey(id));
+  private async requireCredential(
+    profile: AiProfileConfig,
+    expectedOcrModel?: string,
+  ): Promise<string> {
+    const value = await this.secrets.get(credentialKey(profile.id));
     if (!value)
       throw new Error('请先在“模型”页配置当前 AI Profile 的 API Key。');
+    // Deleting and recreating a profile can reuse its id. Check the endpoint
+    // after reading the key, including for a delayed visual fallback.
+    const { aiProfiles, activeAiProfileId } = await this.storage.getSettings();
+    const stored =
+      expectedOcrModel !== undefined
+        ? (aiProfiles.find((p) => p.id === activeAiProfileId) ?? aiProfiles[0])
+        : aiProfiles.find((p) => p.id === profile.id);
+    const current = stored && validateStoredProfile(stored);
+    if (
+      !current ||
+      !sameEndpoint(current, profile) ||
+      (expectedOcrModel !== undefined &&
+        selectedOcrModel(current) !== expectedOcrModel)
+    )
+      throw new Error('AI 服务或 OCR 配置已切换，请重新请求。');
     return value;
   }
 

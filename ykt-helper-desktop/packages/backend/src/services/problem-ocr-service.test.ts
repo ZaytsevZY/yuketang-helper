@@ -73,8 +73,9 @@ describe('automatic problem OCR', () => {
   it('does not enqueue for a different active OCR profile or model', async () => {
     const f = fixture();
     for (const expected of [
-      { profileId: 'other', model: 'ocr' },
-      { profileId: 'profile', model: 'other' },
+      { profileId: 'other', model: 'ocr', identity: 'profile:ocr' },
+      { profileId: 'profile', model: 'other', identity: 'profile:ocr' },
+      { profileId: 'profile', model: 'ocr', identity: 'replacement:ocr' },
     ]) {
       expect(await f.service.text(f.problem, expected)).toBeNull();
     }

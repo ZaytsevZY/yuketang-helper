@@ -217,3 +217,51 @@ describe('live presentation routing', () => {
     expect(received).not.toHaveBeenCalled();
   });
 });
+
+describe('lesson socket binding', () => {
+  const frame = (
+    collector: BrowserLessonCollector,
+    direction: 'sent' | 'received',
+    message: object,
+  ) =>
+    collector.observeWebSocket({
+      requestId: 'socket',
+      direction,
+      payload: JSON.stringify(message),
+    });
+
+  it('drops the old binding when a socket switches to an unwatched lesson', async () => {
+    const { collector, received } = setup();
+    await frame(collector, 'sent', { op: 'hello', lessonId: 'lesson-1' });
+    await frame(collector, 'sent', { op: 'hello', lessonId: 'other' });
+    await frame(collector, 'received', { op: 'publish', id: 1 });
+    expect(received).not.toHaveBeenCalled();
+
+    await frame(collector, 'sent', { op: 'hello', lessonId: 'lesson-1' });
+    await frame(collector, 'sent', { op: 'heartbeat' });
+    await frame(collector, 'received', { op: 'publish', id: 2 });
+    expect(received).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps same-environment reconnects but isolates reused lesson IDs across environments', async () => {
+    const { collector, received } = setup();
+    const next = vi.fn();
+    await frame(collector, 'sent', { op: 'hello', lessonId: 'lesson-1' });
+    collector.watchLesson(
+      BrowserEnvironment.Standard,
+      'lesson-1',
+      'deck-1',
+      received,
+    );
+    await frame(collector, 'received', { op: 'publish', id: 1 });
+    expect(received).toHaveBeenCalledTimes(1);
+
+    collector.watchLesson(BrowserEnvironment.Pro, 'lesson-1', 'deck-2', next);
+    await frame(collector, 'received', { op: 'publish', id: 2 });
+    expect(next).not.toHaveBeenCalled();
+    await frame(collector, 'sent', { op: 'hello', lessonId: 'lesson-1' });
+    await frame(collector, 'received', { op: 'publish', id: 3 });
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(received).toHaveBeenCalledTimes(1);
+  });
+});

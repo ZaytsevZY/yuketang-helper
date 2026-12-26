@@ -173,6 +173,9 @@ export class BrowserLessonCollector {
     presentationId: string | null,
     listener: LessonWatch['listener'],
   ): void {
+    const previous = this.#lessons.get(lessonId);
+    if (previous && previous.environment !== environment)
+      this.unwatchLesson(lessonId);
     this.#lessons.set(lessonId, {
       status: {
         lessonId,
@@ -420,9 +423,11 @@ export class BrowserLessonCollector {
 
     if (input.direction === 'sent') {
       const lessonId = helloLessonId(message);
-      if (lessonId && this.#lessons.has(lessonId)) {
+      if (!lessonId) return;
+      // A new hello supersedes the old binding even if we do not watch its destination.
+      if (this.#lessons.has(lessonId))
         this.#socketLessons.set(input.requestId, lessonId);
-      }
+      else this.#socketLessons.delete(input.requestId);
       return;
     }
 

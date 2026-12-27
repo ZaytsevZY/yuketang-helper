@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ProblemType } from '@ykt/contracts';
 import { parseOcrQuestion } from './ocr-question.js';
+import { requestMetrics, type RequestMetrics } from '../llm/request-report.js';
 import type {
   GeneratedTextResult,
   Presentation,
@@ -16,6 +17,8 @@ export interface OcrRecipe {
 }
 interface Task {
   requested: boolean;
+  owner?: RequestMetrics | undefined;
+  fromStorage?: boolean;
   expiresAt?: number;
   key: string;
   imageUrl: string;
@@ -116,26 +119,38 @@ export class ProblemOcrService {
     expected?: Pick<OcrRecipe, 'profileId' | 'model'>,
     retryFailed = false,
   ): Promise<string | null> {
-    const task = await this.ensure(problem, true, expected, retryFailed).catch(
-      () => null,
-    );
-    if (!task) return null;
+    const lookup = await this.ensure(
+      problem,
+      true,
+      expected,
+      retryFailed,
+    ).catch(() => null);
+    if (!lookup) return null;
+    const { task, reuse } = lookup;
+    const metrics = requestMetrics.getStore();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const result = await Promise.race([
       task.promise,
       new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), 90_000);
+        timer = setTimeout(() => {
+          // A queued task may still reach the provider after this answer returns.
+          if (metrics) metrics.ocrWaitTimedOut = true;
+          resolve(null);
+        }, 90_000);
         timer.unref?.();
       }),
     ]).finally(() => {
       if (timer) clearTimeout(timer);
     });
-    return this.#running &&
+    const current =
+      this.#running &&
       !this.evictIfExpired(task) &&
       this.#bindings.get(problem.id)?.task === task &&
-      this.fingerprint(problem) === this.#bindings.get(problem.id)?.fingerprint
-      ? result
-      : null;
+      this.fingerprint(problem) === this.#bindings.get(problem.id)?.fingerprint;
+    if (!current || !result) return null;
+    if (metrics)
+      metrics.ocrReuse = reuse ?? (task.fromStorage ? 'cache' : null);
+    return result;
   }
 
   stop(): void {
@@ -173,7 +188,7 @@ export class ProblemOcrService {
     priority: boolean,
     expected?: Pick<OcrRecipe, 'profileId' | 'model'>,
     retryFailed = false,
-  ): Promise<Task | null> {
+  ): Promise<{ task: Task; reuse: 'cache' | 'shared' | null } | null> {
     if (!this.#running) return null;
     const imageUrl = this.deps.image(problem);
     if (!imageUrl) return null;
@@ -209,6 +224,7 @@ export class ProblemOcrService {
       return null;
     const key = `problem-ocr:v1:${digest(JSON.stringify([stableImage(imageUrl), recipe.identity]))}`;
     let task = this.#tasks.get(key);
+    let reuse: 'cache' | 'shared' | null = null;
     if (
       !task ||
       this.evictIfExpired(task) ||
@@ -220,6 +236,7 @@ export class ProblemOcrService {
       });
       task = {
         requested: priority,
+        owner: priority ? requestMetrics.getStore() : undefined,
         key,
         imageUrl,
         recipe,
@@ -229,8 +246,11 @@ export class ProblemOcrService {
       };
       this.#tasks.set(key, task);
       this.#queue.push(task);
-    } else if (task.view.status === 'queued') {
-      task.imageUrl = imageUrl; // Refresh expiring signed image links before download.
+    } else {
+      reuse = task.view.status === 'ready' ? 'cache' : 'shared';
+      if (task.view.status === 'queued') {
+        task.imageUrl = imageUrl; // Refresh expiring signed image links before download.
+      }
     }
     this.#bindings.set(problem.id, { key, fingerprint, task });
     if (priority) task.requested = true;
@@ -242,7 +262,7 @@ export class ProblemOcrService {
       }
     }
     this.pump();
-    return task;
+    return { task, reuse };
   }
 
   private pump(): void {
@@ -254,10 +274,16 @@ export class ProblemOcrService {
         text: '',
         message: '正在自动识别题目页。',
       };
-      void this.run(task).finally(() => {
-        this.#active--;
-        this.pump();
-      });
+      // A different request may have freed this queue slot. Background work
+      // must never inherit that request's metrics.
+      const owner = task.owner;
+      delete task.owner;
+      void requestMetrics
+        .run(owner, () => this.run(task))
+        .finally(() => {
+          this.#active--;
+          this.pump();
+        });
     }
   }
 
@@ -281,8 +307,10 @@ export class ProblemOcrService {
           value.profileId === task.recipe.profileId &&
           typeof value.text === 'string' &&
           usableOcr(value.text)
-        )
+        ) {
+          task.fromStorage = true;
           text = value.text.trim();
+        }
       }
       if (!text) {
         const image = this.deps.prepareImage

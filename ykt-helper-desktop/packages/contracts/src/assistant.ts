@@ -93,6 +93,26 @@ export interface AnswerProposal {
   readonly model: string;
   readonly contextSources: readonly string[];
   readonly createdAt: string;
+  /** Returned with a live reply only. Never part of the stored proposal. */
+  readonly requestReport?: AiRequestReport;
+}
+
+export interface TokenUsage {
+  readonly input: number | null;
+  readonly output: number | null;
+  readonly total: number | null;
+}
+
+export interface AiRequestReport {
+  readonly elapsedMs: number;
+  readonly messages: number;
+  readonly images: number;
+  readonly modelUsage: TokenUsage | null;
+  /** New OCR provider calls for this request, excluding background and shared work. */
+  readonly ocrCalls: number;
+  readonly ocrTokens: number | null;
+  readonly ocrWaitTimedOut?: boolean;
+  readonly ocrReuse: 'cache' | 'shared' | null;
 }
 
 export interface RecognizeSlideInput {

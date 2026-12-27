@@ -59,10 +59,25 @@ export class OpenAiCompatibleProvider implements AiProviderPlugin {
     if (!response.ok) {
       throw new Error(`AI 接口请求失败：HTTP ${response.status}`);
     }
-    const content = responseContent(await response.json());
+    const payload: unknown = await response.json();
+    const usage = asRecord(asRecord(payload)?.usage);
+    if (usage) {
+      request.onUsage?.({
+        input: tokenCount(usage.prompt_tokens ?? usage.input_tokens),
+        output: tokenCount(usage.completion_tokens ?? usage.output_tokens),
+        total: tokenCount(usage.total_tokens),
+      });
+    }
+    const content = responseContent(payload);
     if (!content) throw new Error('AI 接口未返回文本内容。');
     return content;
   }
+}
+
+function tokenCount(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : null;
 }
 
 function parseModelList(value: unknown): readonly AiModelInfo[] {

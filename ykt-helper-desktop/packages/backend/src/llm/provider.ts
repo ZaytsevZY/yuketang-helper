@@ -1,4 +1,4 @@
-import type { AiModelInfo } from '@ykt/contracts';
+import type { AiModelInfo, TokenUsage } from '@ykt/contracts';
 
 export const OPENAI_COMPATIBLE_PROVIDER_ID = 'openai-compatible';
 
@@ -12,6 +12,7 @@ export interface AiProviderCompletionRequest extends AiProviderDiscoveryRequest 
   readonly messages: readonly unknown[];
   readonly temperature?: number;
   readonly signal?: AbortSignal;
+  readonly onUsage?: (usage: TokenUsage) => void;
 }
 
 export interface AiProviderPlugin {

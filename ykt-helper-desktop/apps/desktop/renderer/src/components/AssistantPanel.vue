@@ -10,6 +10,7 @@ import {
   watch,
 } from 'vue';
 import {
+  parseLessonPage,
   ProblemType,
   supportsAutomaticImages,
   type AiProfileView,
@@ -33,6 +34,7 @@ import {
   type ValidationResult,
 } from '@ykt/contracts';
 
+import ClassroomDiagnostics from './ClassroomDiagnostics.vue';
 import AssignmentsPanel from './AssignmentsPanel.vue';
 import CourseProgressPanel from './CourseProgressPanel.vue';
 import type { AssignmentAiDraft } from '../assignment-ai';
@@ -1011,7 +1013,8 @@ async function loadLessonData() {
   )
     return;
   if (collectionResult.status === 'fulfilled') {
-    if (collectionResult.value) receiveCollectionStatus(collectionResult.value);
+    if (collectionResult.value?.environment === environment)
+      receiveCollectionStatus(collectionResult.value);
     // A push may arrive while the other reads are still pending.
     else if (collectionStatus.value === previousCollectionStatus)
       collectionStatus.value = null;
@@ -2411,6 +2414,21 @@ function problemTypeLabel(type: ProblemContext['type']): string {
     [ProblemType.Unknown]: '未知题型',
   }[type];
 }
+
+// A diagnostics window can stay mounted across classroom tab switches.
+watch(
+  [
+    workspaceReady,
+    () => {
+      if (props.page !== 'diagnostics' || props.active === false) return;
+      const page = parseLessonPage(props.browserUrl);
+      return page?.environment === props.environment ? page.lessonId : undefined;
+    },
+  ],
+  ([ready, id]) => {
+    if (ready && id && id !== selectedLessonId.value) setLesson(id);
+  },
+);
 
 function sourceTitle(entry: NetworkEntry): string {
   if (entry.kind === 'http') {
@@ -4116,6 +4134,23 @@ function clamp(value: number, min: number, max: number): number {
               {{ busy === 'logs' ? '读取中' : '刷新日志' }}
             </button>
           </div>
+
+          <ClassroomDiagnostics
+            v-if="active !== false"
+            :key="environment + '-' + selectedLessonId"
+            :environment="environment"
+            :lesson-id="currentCollectionStatus?.lessonId ?? ''"
+            :title-text="selectedLesson?.title ?? ''"
+            :collection="currentCollectionStatus"
+            :presentations="presentations"
+            :problems="problems"
+            :auto-ocr="settings?.autoQuestionOcr === true"
+            :connecting="connectingLesson"
+            :now="collectionNow"
+            @reconnect="connectLesson"
+            @sync="loadLessonData"
+            @classroom="emit('selectPage', 'classroom')"
+          />
 
           <dl class="fact-list">
             <div>

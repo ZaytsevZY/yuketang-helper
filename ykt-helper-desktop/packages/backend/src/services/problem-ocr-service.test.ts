@@ -177,6 +177,182 @@ describe('automatic problem OCR', () => {
     f.service.stop();
   });
 
+  it('retries only current failures with automatic OCR enabled', async () => {
+    const f = fixture();
+    let enabled = true;
+    const service = new ProblemOcrService({
+      ...f.deps,
+      autoEnabled: async () => enabled,
+      image: (problem) => `https://example.com/${problem.id}.png`,
+    });
+    const ready = { ...f.problem, id: 'ready' };
+    const unseen = { ...f.problem, id: 'unseen' };
+    const all = [f.problem, ready, unseen];
+    f.recognize.mockRejectedValueOnce(new Error('timeout'));
+    await service.text(f.problem);
+    await service.text(ready);
+    enabled = false;
+    const current = vi.fn();
+    await expect(service.retryFailures(all, current)).rejects.toThrow('已关闭');
+    enabled = true;
+    expect(
+      await service.retryFailures(
+        [{ ...f.problem, lessonId: 'other' }],
+        current,
+      ),
+    ).toBe(0);
+    expect(await service.retryFailures(all, current)).toBe(1);
+    expect(await service.retryFailures(all, current)).toBe(0);
+    expect(await service.text(f.problem)).toContain('图片题干');
+    expect(f.recognize).toHaveBeenCalledTimes(3);
+    expect(service.peek(unseen)).toBeUndefined();
+    service.stop();
+    f.service.stop();
+  });
+
+  it('does not retry after a service replacement with the same profile and model', async () => {
+    const f = fixture();
+    f.recognize.mockRejectedValueOnce(new Error('timeout'));
+    await f.service.text(f.problem);
+    f.setRecipe({
+      profileId: 'profile',
+      model: 'ocr',
+      identity: 'replacement',
+    });
+    expect(await f.service.retryFailures([f.problem], vi.fn())).toBe(0);
+    expect(f.recognize).toHaveBeenCalledOnce();
+    f.service.stop();
+  });
+
+  it('rechecks the classroom after the asynchronous recipe lookup', async () => {
+    const f = fixture();
+    const recipe = vi.fn(f.deps.recipe);
+    const service = new ProblemOcrService({ ...f.deps, recipe });
+    f.recognize.mockRejectedValueOnce(new Error('timeout'));
+    await service.text(f.problem);
+    let active = true;
+    recipe.mockImplementationOnce(async () => {
+      active = false;
+      return f.deps.recipe();
+    });
+    await expect(
+      service.retryFailures([f.problem], () => {
+        if (!active) throw new Error('changed');
+      }),
+    ).rejects.toThrow('changed');
+    expect(f.recognize).toHaveBeenCalledOnce();
+    service.stop();
+    f.service.stop();
+  });
+
+  it('leaves queued and loading retries failed when the classroom changes', async () => {
+    const f = fixture();
+    const image = Promise.withResolvers<string>();
+    const prepareImage = vi.fn(async (url: string) => url);
+    const service = new ProblemOcrService({
+      ...f.deps,
+      image: (problem) => `https://example.com/${problem.id}.png`,
+      prepareImage,
+    });
+    const problems = ['a', 'b', 'c'].map((id) => ({ ...f.problem, id }));
+    for (const problem of problems) {
+      f.recognize.mockRejectedValueOnce(new Error('timeout'));
+      await service.text(problem);
+    }
+    prepareImage.mockClear().mockReturnValue(image.promise);
+    let active = true;
+    const assertCurrent = () => {
+      if (!active) throw new Error('changed');
+    };
+    expect(await service.retryFailures(problems, assertCurrent)).toBe(3);
+    await vi.waitFor(() => expect(prepareImage).toHaveBeenCalledTimes(2));
+    expect(service.peek(problems[2]!)?.status).toBe('queued');
+    active = false;
+    image.resolve('image');
+    await vi.waitFor(() => {
+      for (const problem of problems)
+        expect(service.peek(problem)?.status).toBe('failed');
+    });
+    expect(prepareImage).toHaveBeenCalledTimes(2);
+    expect(f.recognize).toHaveBeenCalledTimes(3);
+    active = true;
+    expect(await service.retryFailures(problems, assertCurrent)).toBe(3);
+    await vi.waitFor(() => {
+      for (const problem of problems)
+        expect(service.peek(problem)?.status).toBe('ready');
+    });
+    expect(f.recognize).toHaveBeenCalledTimes(6);
+    service.stop();
+    f.service.stop();
+  });
+
+  it.each(['service URL', 'classroom'])(
+    'rejects a retry if the %s changes before recognition',
+    async (change) => {
+      const f = fixture();
+      const recipe = vi.fn(f.deps.recipe);
+      const prepareImage = vi.fn(async (url: string) => url);
+      const service = new ProblemOcrService({
+        ...f.deps,
+        recipe,
+        prepareImage,
+      });
+      f.recognize.mockRejectedValueOnce(new Error('timeout'));
+      await service.text(f.problem);
+      let active = true;
+      prepareImage.mockImplementationOnce(async (url) => {
+        if (change === 'service URL') {
+          f.setRecipe({
+            profileId: 'profile',
+            model: 'ocr',
+            identity: 'new-url',
+          });
+        } else {
+          recipe.mockImplementationOnce(async () => {
+            active = false;
+            return f.deps.recipe();
+          });
+        }
+        return url;
+      });
+      await service.retryFailures([f.problem], () => {
+        if (!active) throw new Error('changed');
+      });
+      await vi.waitFor(() =>
+        expect(service.peek(f.problem)?.status).toBe('failed'),
+      );
+      expect(f.recognize).toHaveBeenCalledOnce();
+      service.stop();
+      f.service.stop();
+    },
+  );
+
+  it('keeps an explicit request sharing a diagnostic retry active', async () => {
+    const f = fixture();
+    const image = Promise.withResolvers<string>();
+    const prepareImage = vi.fn(async (url: string) => url);
+    const service = new ProblemOcrService({ ...f.deps, prepareImage });
+    f.recognize.mockRejectedValueOnce(new Error('timeout'));
+    await service.text(f.problem);
+    prepareImage.mockReturnValueOnce(image.promise);
+    let active = true;
+    await service.retryFailures([f.problem], () => {
+      if (!active) throw new Error('changed');
+    });
+    await vi.waitFor(() => expect(prepareImage).toHaveBeenCalledTimes(2));
+    active = false;
+    const shared = { ...f.problem, id: 'shared', lessonId: 'other' };
+    const result = service.text(shared);
+    await vi.waitFor(() =>
+      expect(service.peek(shared)?.status).toBe('running'),
+    );
+    image.resolve('image');
+    expect(await result).toContain('图片题干');
+    expect(f.recognize).toHaveBeenCalledTimes(2);
+    service.stop();
+    f.service.stop();
+  });
+
   it('invalidates stale OCR on image or model changes and does not mutate canonical options', async () => {
     const f = fixture();
     await f.service.text(f.problem);

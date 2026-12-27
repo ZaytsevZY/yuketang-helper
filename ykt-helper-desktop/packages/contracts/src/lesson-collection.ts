@@ -19,4 +19,7 @@ export interface LessonCollectionStatus {
   readonly slideCount: number;
   readonly problemCount: number;
   readonly detail: string;
+  /** Browser observations only. A hello does not guarantee a healthy server. */
+  readonly socket?: 'observed' | 'closed' | 'unknown';
+  readonly lastMessageAt?: number | null;
 }

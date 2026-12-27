@@ -193,7 +193,7 @@ export class ActiveLessonService {
   }
 
   async submitAnswer(input: AnswerInput): Promise<SubmissionResult> {
-    const problem = this.#problems.getProblem(input.problemId);
+    const problem = this.#problems.getProblem(input.problemId, input.lessonId);
     const validation = this.#problems.validateAnswer(input);
     if (!validation.valid || !validation.normalizedAnswer) {
       throw new YuketangError({

@@ -39,18 +39,18 @@ const usage = `Usage:
   ykt slide read <slide-id> --lesson <lesson-id> [--presentation <id>]
   ykt slide download <slide-id> --lesson <lesson-id> [--presentation <id>] --out <path>
   ykt problem list --lesson <lesson-id>
-  ykt problem get <problem-id>
+  ykt problem get <problem-id> [--lesson <lesson-id>]
   ykt ai profile list
   ykt ai profile connect --base-url <url> --api-key <key|-> [--provider <id>]
   ykt ai profile assign <profile-id> --model <m> --vision-model <m> --ocr-model <m> --translation-model <m> --temperature <number|null>
   ykt ai profile select <profile-id>
   ykt ai profile refresh <profile-id>
   ykt ai profile delete <profile-id>
-  ykt ai ask --prompt <text|-> [--problem <problem-id>] [--context <id>] [--session <id>] [--images <url,url>] [--capture-page] [--retry]
+  ykt ai ask --prompt <text|-> [--problem <problem-id> [--lesson <lesson-id>]] [--context <id>] [--session <id>] [--images <url,url>] [--capture-page] [--retry]
   ykt ai translate --text <text|-> --to <language>
-  ykt answer propose <problem-id> [--prompt <text>]
-  ykt answer validate <problem-id> --from -
-  ykt answer submit <problem-id> --from - --commit [--proposal <id>] [--confirmed-by <user|agent>] [--force-retry]
+  ykt answer propose <problem-id> [--lesson <lesson-id>] [--prompt <text>]
+  ykt answer validate <problem-id> [--lesson <lesson-id>] --from -
+  ykt answer submit <problem-id> [--lesson <lesson-id>] --from - --commit [--proposal <id>] [--confirmed-by <user|agent>] [--force-retry]
   ykt simulate <reset|show-slide|publish-courseware|publish-problem-object|publish-problem-scalar|finish-lesson>
   ykt simulate state
   ykt source open <renderer|ipc|backend|routing|storage>
@@ -194,7 +194,10 @@ async function execute(args: ParsedArgs): Promise<JsonValue> {
       );
     }
     if (action === 'get' && id) {
-      return requestDesktop(CliRpcMethod.ProblemGet, json({ id }));
+      return requestDesktop(
+        CliRpcMethod.ProblemGet,
+        json({ id, ...lessonScope(args) }),
+      );
     }
   }
 
@@ -209,7 +212,11 @@ async function execute(args: ParsedArgs): Promise<JsonValue> {
       const customPrompt = option(args, 'prompt');
       return requestDesktop(
         CliRpcMethod.AnswerPropose,
-        json({ problemId: id, ...(customPrompt ? { customPrompt } : {}) }),
+        json({
+          problemId: id,
+          ...lessonScope(args),
+          ...(customPrompt ? { customPrompt } : {}),
+        }),
       );
     }
     if (action === 'validate' && id) {
@@ -353,7 +360,7 @@ async function executeAsk(args: ParsedArgs): Promise<JsonValue> {
     json({
       prompt,
       ...(option(args, 'problem')
-        ? { problemId: option(args, 'problem') }
+        ? { problemId: option(args, 'problem'), ...lessonScope(args) }
         : {}),
       ...(option(args, 'context')
         ? { contextId: option(args, 'context') }
@@ -485,6 +492,12 @@ async function executeNetwork(
   }
 }
 
+function lessonScope(args: ParsedArgs) {
+  return args.options.has('lesson')
+    ? { lessonId: requiredOption(args, 'lesson') }
+    : {};
+}
+
 async function answerInput(
   args: ParsedArgs,
   problemId: string,
@@ -506,6 +519,7 @@ async function answerInput(
   const idempotencyKey = stringField(record, 'idempotencyKey');
   return json({
     problemId,
+    ...lessonScope(args),
     answer: record.answer,
     ...(submitting ? { commit: true } : {}),
     ...(proposalId ? { proposalId } : {}),

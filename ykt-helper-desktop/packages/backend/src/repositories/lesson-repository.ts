@@ -1,4 +1,9 @@
-import type { Lesson, Problem } from '@ykt/contracts';
+import {
+  ErrorCode,
+  YuketangError,
+  type Lesson,
+  type Problem,
+} from '@ykt/contracts';
 
 import { LessonSession } from '../domain/lesson-session.js';
 
@@ -36,10 +41,19 @@ export class InMemoryLessonRepository implements LessonRepository {
   findProblem(
     problemId: string,
   ): { session: LessonSession; problem: Problem } | undefined {
+    // Legacy callers may omit the classroom only for unique problem IDs.
+    let match: { session: LessonSession; problem: Problem } | undefined;
     for (const session of this.#sessions.values()) {
       const problem = session.problems.get(problemId);
-      if (problem) return { session, problem };
+      if (!problem) continue;
+      if (match) {
+        throw new YuketangError({
+          code: ErrorCode.Conflict,
+          message: '多个课堂有相同题号，请指定课堂。',
+        });
+      }
+      match = { session, problem };
     }
-    return undefined;
+    return match;
   }
 }

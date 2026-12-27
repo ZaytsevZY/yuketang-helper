@@ -71,8 +71,8 @@ function setupPanel() {
     prompt: 'Select options',
     options: ['one', 'two', 'three'],
   };
-  panel.problems.value = [problem];
   panel.selectedLessonId.value = 'l1';
+  panel.problems.value = [problem];
   return { panel, api, problem, emit, props };
 }
 
@@ -126,6 +126,7 @@ describe('automatic draft-only answers', () => {
     await panel.submitAnswer();
     expect(api.submitAnswer).toHaveBeenCalledExactlyOnceWith({
       problemId: 'p1',
+      lessonId: 'l1',
       answer: 'AC',
       proposalId: 'proposal-p1',
       confirmedBy: 'user',
@@ -213,6 +214,7 @@ describe('automatic draft-only answers', () => {
     await nextTick();
     panel.selectedLessonId.value = 'l2';
     panel.problems.value = [{ ...problem, lessonId: 'l2' }];
+    panel.selectedProblemId.value = problem.id;
     await nextTick();
     expect(panel.answerDraft.value).toBe('');
     expect(panel.appliedProposalId.value).toBe('');
@@ -220,6 +222,7 @@ describe('automatic draft-only answers', () => {
     await nextTick();
     panel.selectedLessonId.value = problem.lessonId;
     panel.problems.value = [problem];
+    panel.selectedProblemId.value = problem.id;
     await nextTick();
     expect(panel.answerDraft.value).toBe('B');
     expect(panel.appliedProposalId.value).toBe('proposal-p1');
@@ -240,16 +243,18 @@ describe('automatic draft-only answers', () => {
     await nextTick();
     props.environment = 'standard';
     await vi.advanceTimersByTimeAsync(0);
-    panel.problems.value = [problem];
     panel.selectedLessonId.value = problem.lessonId;
+    panel.problems.value = [problem];
+    panel.selectedProblemId.value = problem.id;
     await nextTick();
     expect(panel.answerDraft.value).toBe('');
     panel.answerDraft.value = 'C';
     await nextTick();
     props.environment = 'changjiang';
     await vi.advanceTimersByTimeAsync(0);
-    panel.problems.value = [problem];
     panel.selectedLessonId.value = problem.lessonId;
+    panel.problems.value = [problem];
+    panel.selectedProblemId.value = problem.id;
     await nextTick();
     expect(panel.answerDraft.value).toBe('B');
   });
@@ -279,6 +284,7 @@ describe('automatic draft-only answers', () => {
     panel.presentations.value = [
       {
         id: 'deck',
+        lessonId: problem.lessonId,
         slides: [
           { id: 's1', imageUrl: 'https://example.test/first.png' },
           { id: 's2', imageUrl: 'https://example.test/second.png' },

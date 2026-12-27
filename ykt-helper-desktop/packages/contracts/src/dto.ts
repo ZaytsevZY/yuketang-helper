@@ -75,6 +75,7 @@ export interface ProblemOcr {
 }
 
 export interface AnswerInput {
+  lessonId?: string;
   problemId: string;
   answer: string | AnswerValue;
   forceRetry?: boolean;

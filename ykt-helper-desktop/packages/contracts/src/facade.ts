@@ -85,7 +85,7 @@ export interface YuketangFacade {
   listPresentations(lessonId: string): Promise<readonly Presentation[]>;
   listProblems(lessonId: string): Promise<readonly ProblemContext[]>;
   watchLesson(id: string): AsyncIterable<LessonEvent>;
-  getProblem(id: string): Promise<ProblemContext>;
+  getProblem(id: string, lessonId?: string): Promise<ProblemContext>;
   validateAnswer(input: AnswerInput): Promise<ValidationResult>;
   submitAnswer(input: AnswerInput): Promise<SubmissionResult>;
 }

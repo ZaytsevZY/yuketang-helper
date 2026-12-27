@@ -17,6 +17,13 @@ async function setup() {
   });
   vi.spyOn(client, 'listLessons').mockResolvedValue([
     {
+      id: 'other',
+      title: 'Other',
+      status: 'ended',
+      classroomId: null,
+      presentationId: null,
+    },
+    {
       id: 'lesson',
       title: 'Test',
       status: 'active',
@@ -77,6 +84,59 @@ async function setup() {
 }
 
 describe('managed submission acknowledgments', () => {
+  it('resolves repeated IDs only in the requested lesson and checks proposal ownership', async () => {
+    const { runtime, dataStore, post } = await setup();
+    const { facade, lessons } = runtime;
+    const other = lessons.getSession('other')!;
+    for (const problem of lessons.getSession('lesson')!.problems.values()) {
+      other.upsertProblem({ ...problem, lessonId: 'other', options: ['A'] });
+    }
+    const input = { lessonId: 'lesson', problemId: 'first', answer: 'B' };
+    await expect(facade.getProblem('first')).rejects.toMatchObject({
+      code: 'CONFLICT',
+    });
+    await expect(
+      facade.submitAnswer({ problemId: 'first', answer: 'A' }),
+    ).rejects.toThrow('多个课堂');
+    await expect(
+      facade.validateAnswer({ ...input, lessonId: 'missing' }),
+    ).rejects.toThrow('课堂');
+    expect((await facade.validateAnswer(input)).valid).toBe(true);
+    expect(
+      (await facade.validateAnswer({ ...input, lessonId: 'other' })).valid,
+    ).toBe(false);
+    const managed = {
+      ...input,
+      proposalId: 'proposal-first',
+      confirmedBy: 'agent' as const,
+    };
+    await expect(facade.submitAnswer(managed)).rejects.toThrow('多个课堂');
+    const original = (await dataStore.getDocument(
+      'ai:proposal:proposal-first',
+    ))!;
+    const bind = (lessonId: string) =>
+      dataStore.putDocument({
+        ...original,
+        value: {
+          id: managed.proposalId,
+          problemId: input.problemId,
+          lessonId,
+          status: 'ready',
+          answer: ['B'],
+        },
+      });
+    await bind('other');
+    await expect(facade.submitAnswer(managed)).rejects.toThrow('课堂');
+    expect(post).not.toHaveBeenCalled();
+    await bind('lesson');
+    await facade.submitAnswer(managed);
+    await facade.submitAnswer({ ...input, problemId: 'second' });
+    expect(post.mock.calls.map(([, id]) => id)).toEqual(['lesson', 'lesson']);
+    for (const id of ['first', 'second']) {
+      expect((await facade.getProblem(id, 'lesson')).result).toEqual(['B']);
+      expect((await facade.getProblem(id, 'other')).result).toBeNull();
+    }
+  });
   it('updates the first answer and leaves the second question independently submittable', async () => {
     const { runtime, post, submit } = await setup();
     await submit('first');

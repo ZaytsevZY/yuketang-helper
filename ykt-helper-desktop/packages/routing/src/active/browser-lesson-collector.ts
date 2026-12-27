@@ -39,6 +39,7 @@ export interface ObservedBrowserWebSocketFrame {
 
 interface LessonWatch {
   status: LessonCollectionStatus;
+  socket: { observed: boolean; lastMessageAt: number | null };
   environment: BrowserEnvironment;
   presentationId: string | null;
   listener: (observation: BrowserLessonObservation) => void | Promise<void>;
@@ -89,7 +90,17 @@ export class BrowserLessonCollector {
   >();
 
   getCollectionStatus(lessonId: string): LessonCollectionStatus | null {
-    return this.#lessons.get(lessonId)?.status ?? null;
+    const watch = this.#lessons.get(lessonId);
+    if (!watch) return null;
+    return {
+      ...watch.status,
+      socket: !watch.socket.observed
+        ? 'unknown'
+        : [...this.#socketLessons.values()].includes(lessonId)
+          ? 'observed'
+          : 'closed',
+      lastMessageAt: watch.socket.lastMessageAt,
+    };
   }
 
   onCollectionStatusChanged(
@@ -106,7 +117,8 @@ export class BrowserLessonCollector {
     const watch = this.#lessons.get(lessonId);
     if (!watch) return;
     watch.status = { ...watch.status, ...patch, updatedAt: Date.now() };
-    for (const listener of this.#statusListeners) listener(watch.status);
+    const status = this.getCollectionStatus(lessonId)!;
+    for (const listener of this.#statusListeners) listener(status);
   }
 
   /** Only matching PPT traffic can change a connected lesson's progress. */
@@ -188,6 +200,7 @@ export class BrowserLessonCollector {
       environment,
       presentationId,
       listener,
+      socket: this.socketHistory(environment, lessonId),
       problemIds: new Set(),
       seenMessages: new Set(),
     });
@@ -221,6 +234,13 @@ export class BrowserLessonCollector {
         item.presentationId,
       );
     }
+  }
+
+  private socketHistory(environment: BrowserEnvironment, lessonId: string) {
+    const watch = this.#lessons.get(lessonId);
+    if (watch?.environment === environment) return watch.socket;
+    if (watch) this.unwatchLesson(lessonId);
+    return { observed: false, lastMessageAt: null };
   }
 
   unwatchLesson(lessonId: string): void {
@@ -416,6 +436,20 @@ export class BrowserLessonCollector {
       return;
     }
     const message = parseJson(input.payload ?? '');
+    // Sample on the existing collection read, without broadcasting every frame.
+    // Even duplicate events and non-JSON heartbeats count as received activity.
+    if (input.direction === 'received') {
+      const id = this.#socketLessons.get(input.requestId);
+      const watch = id && this.#lessons.get(id);
+      if (watch) watch.socket.lastMessageAt = Date.now();
+    } else {
+      const id = helloLessonId(message);
+      if (id) {
+        const watch = this.#lessons.get(id);
+        if (watch) watch.socket.observed = true;
+        else this.#socketLessons.delete(input.requestId);
+      }
+    }
     if (message === null) return;
 
     if (input.direction === 'sent') {

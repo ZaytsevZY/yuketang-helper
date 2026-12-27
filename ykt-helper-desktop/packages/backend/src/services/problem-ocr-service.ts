@@ -23,11 +23,17 @@ interface Task {
   view: ProblemOcr;
   promise: Promise<string | null>;
   resolve(value: string | null): void;
+  assertCurrent?(): void;
 }
 interface Binding {
   key: string;
   fingerprint: string;
   task: Task;
+}
+interface RetryRequest {
+  problem: ProblemContext;
+  previous: Binding;
+  assertCurrent: () => void;
 }
 interface Dependencies {
   storage: AppDataStore;
@@ -111,6 +117,33 @@ export class ProblemOcrService {
     return { ...view, ...parsed };
   }
 
+  /** Reuse the queue without starting untouched questions or changing profiles. */
+  async retryFailures(
+    problems: readonly ProblemContext[],
+    assertCurrent: () => void,
+  ): Promise<number> {
+    const requests: RetryRequest[] = [];
+    for (const problem of problems) {
+      if (this.peek(problem)?.status !== 'failed') continue;
+      const previous = this.#bindings.get(problem.id)!;
+      requests.push({ problem, previous, assertCurrent });
+    }
+    if (this.deps.autoEnabled && !(await this.deps.autoEnabled()))
+      throw new Error('自动 OCR 已关闭。');
+    let count = 0;
+    for (const request of requests) {
+      assertCurrent();
+      const task = await this.ensure(
+        request,
+        false,
+        request.previous.task.recipe,
+        true,
+      );
+      if (task) count++;
+    }
+    return count;
+  }
+
   async text(
     problem: ProblemContext,
     expected?: Pick<OcrRecipe, 'profileId' | 'model'>,
@@ -141,7 +174,10 @@ export class ProblemOcrService {
   stop(): void {
     this.#running = false;
     for (const controller of this.#controllers) controller.abort();
-    for (const task of this.#queue.splice(0)) task.resolve(null);
+    for (const task of this.#queue.splice(0)) {
+      delete task.assertCurrent;
+      task.resolve(null);
+    }
     for (const task of this.#tasks.values()) {
       if (task.view.status === 'queued' || task.view.status === 'running')
         task.resolve(null);
@@ -169,17 +205,30 @@ export class ProblemOcrService {
   }
 
   private async ensure(
-    problem: ProblemContext,
+    input: ProblemContext | RetryRequest,
     priority: boolean,
     expected?: Pick<OcrRecipe, 'profileId' | 'model'>,
     retryFailed = false,
   ): Promise<Task | null> {
     if (!this.#running) return null;
+    const problem = 'problem' in input ? input.problem : input;
     const imageUrl = this.deps.image(problem);
     if (!imageUrl) return null;
     const recipe = await this.deps.recipe();
     if (!this.#running) return null;
     const fingerprint = this.fingerprint(problem);
+    if ('problem' in input) {
+      // Revalidate after the final await, before touching the queue or bindings.
+      input.assertCurrent();
+      if (
+        !recipe ||
+        recipe === 'unsupported' ||
+        recipe.identity !== input.previous.task.recipe.identity ||
+        this.#bindings.get(problem.id) !== input.previous ||
+        input.previous.fingerprint !== fingerprint
+      )
+        return null;
+    }
     if (!recipe || recipe === 'unsupported') {
       const view: ProblemOcr = {
         status: 'unavailable',
@@ -227,6 +276,7 @@ export class ProblemOcrService {
         resolve,
         view: { status: 'queued', text: '', message: '题目页 OCR 已排队。' },
       };
+      if ('problem' in input) task.assertCurrent = input.assertCurrent;
       this.#tasks.set(key, task);
       this.#queue.push(task);
     } else if (task.view.status === 'queued') {
@@ -262,6 +312,9 @@ export class ProblemOcrService {
   }
 
   private async run(task: Task): Promise<void> {
+    // Cached tasks must not retain the classroom callback after dispatch.
+    const { assertCurrent } = task;
+    delete task.assertCurrent;
     const controller = new AbortController();
     this.#controllers.add(controller);
     const signal = AbortSignal.any([
@@ -285,6 +338,8 @@ export class ProblemOcrService {
           text = value.text.trim();
       }
       if (!text) {
+        // An explicit analysis can independently request the same shared image.
+        if (!task.requested) assertCurrent?.();
         const image = this.deps.prepareImage
           ? await this.deps.prepareImage(task.imageUrl, signal)
           : task.imageUrl;
@@ -303,6 +358,17 @@ export class ProblemOcrService {
           };
           task.resolve(null);
           return;
+        }
+        if (assertCurrent) {
+          const recipe = await this.deps.recipe();
+          if (
+            !recipe ||
+            recipe === 'unsupported' ||
+            recipe.identity !== task.recipe.identity
+          )
+            throw new Error('OCR 模型配置已改变。');
+          signal.throwIfAborted();
+          if (!task.requested) assertCurrent();
         }
         const result = await this.deps.recognize(image, signal, task.recipe);
         if (

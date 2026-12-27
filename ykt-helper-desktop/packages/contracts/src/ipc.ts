@@ -77,6 +77,7 @@ export const IpcChannel = {
   ListPresentations: 'backend:list-presentations',
   GetLessonCollectionStatus: 'classroom:get-collection-status',
   LessonCollectionStatusChanged: 'classroom:collection-status-changed',
+  RetryLessonOcr: 'classroom:retry-lesson-ocr',
   ListProblems: 'backend:list-problems',
   ValidateAnswer: 'backend:validate-answer',
   SubmitAnswer: 'backend:submit-answer',
@@ -180,6 +181,11 @@ export interface DesktopApi {
   onLessonCollectionStatusChanged(
     listener: (status: LessonCollectionStatus) => void,
   ): () => void;
+  retryLessonOcr(
+    environment: BrowserEnvironment,
+    lessonId: string,
+    problemIds: readonly string[],
+  ): Promise<number>;
   listProblems(lessonId: string): Promise<readonly ProblemContext[]>;
   validateAnswer(input: AnswerInput): Promise<ValidationResult>;
   submitAnswer(input: AnswerInput): Promise<SubmissionResult>;

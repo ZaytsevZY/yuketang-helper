@@ -202,6 +202,17 @@ const api: DesktopApi = Object.freeze({
       );
     };
   },
+  retryLessonOcr: (
+    environment: BrowserEnvironment,
+    lessonId: string,
+    problemIds: readonly string[],
+  ) =>
+    ipcRenderer.invoke(
+      IpcChannel.RetryLessonOcr,
+      environment,
+      lessonId,
+      problemIds,
+    ) as Promise<number>,
   listProblems: (lessonId: string) =>
     ipcRenderer.invoke(IpcChannel.ListProblems, lessonId) as Promise<
       readonly ProblemContext[]

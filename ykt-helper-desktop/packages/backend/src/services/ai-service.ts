@@ -277,6 +277,7 @@ export class AiService {
         initialMessages: customQuestion
           ? slideQuestionMessages(images, input.customPrompt ?? '')
           : answerMessages(problem, images, input.customPrompt ?? '', []),
+        ...(input.requireSession ? { requireSession: true } : {}),
         userMessage: input.customPrompt ?? '',
         retry: input.retry === true,
       });
@@ -309,12 +310,7 @@ export class AiService {
       const refreshContext = turn.isNewSession || input.retry === true;
       // A follow-up must retain the original transcription, including one
       // obtained from an explicit image rather than the classroom slide.
-      const reuseTranscript =
-        textWithOcr &&
-        !refreshContext &&
-        turn.messages.some(
-          (message) => asRecord(message)?.role === 'assistant',
-        );
+      const reuseTranscript = textWithOcr && !refreshContext && turn.hasReply;
 
       // The OCR service prepares the slide itself. Explicit images are handled
       // below and must never be attached to a text-only reasoning request.
@@ -462,6 +458,7 @@ export class AiService {
       }
       if (customQuestion) {
         const answer = rawText.trim();
+        if (!answer) this.#sessions.fail(turn);
         return this.saveProposal({
           id: randomUUID(),
           sessionId,
@@ -495,6 +492,7 @@ export class AiService {
           : validation && !validation.valid
             ? '模型建议未通过答案校验。'
             : null);
+      if (failureReason) this.#sessions.fail(turn);
       return this.saveProposal({
         id: randomUUID(),
         sessionId,

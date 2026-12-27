@@ -477,6 +477,7 @@ async function askAi(
       : {}),
     customPrompt,
     ...(sessionId ? { sessionId } : {}),
+    ...(sessionId && input.retry === true ? { requireSession: true } : {}),
     ...(input.retry === true ? { retry: true } : {}),
   });
 }

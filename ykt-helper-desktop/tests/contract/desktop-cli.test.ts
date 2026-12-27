@@ -437,6 +437,20 @@ describe('CLI command parity', () => {
     expect(method).toHaveBeenCalledWith('profile-1');
   });
 
+  it('requires existing context when retrying a named AI session', async () => {
+    const generateAnswerProposal = vi.fn(async (input: unknown) => input);
+    const handler = handlerFor({ generateAnswerProposal });
+    const input = { prompt: 'Explain', sessionId: 'chat', contextId: 'topic' };
+    await handler(CliRpcMethod.AiAsk, input);
+    expect(generateAnswerProposal.mock.calls[0]![0]).not.toHaveProperty(
+      'requireSession',
+    );
+    await handler(CliRpcMethod.AiAsk, { ...input, retry: true });
+    expect(generateAnswerProposal).toHaveBeenLastCalledWith(
+      expect.objectContaining({ requireSession: true, retry: true }),
+    );
+  });
+
   it('synthesises a CLI context id for free-form AI questions', async () => {
     const generateAnswerProposal = vi.fn(async (input: unknown) => input);
     const handler = handlerFor({ generateAnswerProposal });

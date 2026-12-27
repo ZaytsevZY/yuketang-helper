@@ -12,7 +12,6 @@ import {
   type ClassroomSimulationAction,
   type CliRpcMethod as CliRpcMethodValue,
   type ConnectAiProfileInput,
-  type GenerateAnswerProposalInput,
   type JsonValue,
   type NetworkSnapshot,
   type Presentation,
@@ -445,14 +444,12 @@ async function askAi(
   const explicitImages = stringArray(input.images);
   const captureCurrentPage = input.captureCurrentPage === true;
 
-  let imageUrls: string[] = [];
-  let imageSource: GenerateAnswerProposalInput['imageSource'] | undefined;
-  if (explicitImages.length > 0) {
-    imageUrls = await Promise.all(
-      explicitImages.map((url) => context.prepareImage(url)),
-    );
-    imageSource = 'slide';
-  } else if (captureCurrentPage) {
+  if (captureCurrentPage && !explicitImages.length && !problemId) desktop();
+  async function prepareImages() {
+    if (explicitImages.length)
+      return Promise.all(
+        explicitImages.map((url) => context.prepareImage(url)),
+      );
     // The backend resolves the problem slide with the active profile. Keep
     // page capture a fallback only when no problem slide exists.
     const problem = problemId ? await facade.getProblem(problemId) : null;
@@ -465,20 +462,22 @@ async function askAi(
             (slide) => slide.id === problem.slideId && slide.imageUrl,
           ),
       );
-    if (!hasSlide) {
-      imageUrls = [await desktop().captureCurrentPage()];
-      imageSource = 'browser-page';
-    }
+    return hasSlide ? [] : [await desktop().captureCurrentPage()];
   }
 
   return facade.generateAnswerProposal({
     ...(problemId
       ? { problemId }
       : { contextId: contextId ?? `cli:${randomUUID()}` }),
-    ...(imageUrls.length ? { imageUrls } : {}),
-    ...(imageSource ? { imageSource } : {}),
+    ...(explicitImages.length || captureCurrentPage
+      ? {
+          prepareImages,
+          imageSource: explicitImages.length ? 'slide' : 'browser-page',
+        }
+      : {}),
     customPrompt,
     ...(sessionId ? { sessionId } : {}),
+    ...(sessionId && input.retry === true ? { requireSession: true } : {}),
     ...(input.retry === true ? { retry: true } : {}),
   });
 }

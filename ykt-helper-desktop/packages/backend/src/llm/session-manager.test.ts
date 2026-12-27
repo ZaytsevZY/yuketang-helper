@@ -8,6 +8,7 @@ describe('LlmSessionManager', () => {
     const first = sessions.begin({
       sessionId: 'session-1',
       problemId: 'problem-1',
+      profileKey: 'profile-1',
       initialMessages: [
         { role: 'system', content: 'Answer the problem.' },
         { role: 'user', content: 'Initial problem' },
@@ -18,6 +19,7 @@ describe('LlmSessionManager', () => {
     const retry = sessions.begin({
       sessionId: first.sessionId,
       problemId: 'problem-1',
+      profileKey: 'profile-1',
       initialMessages: [],
       userMessage: '',
       retry: true,
@@ -31,6 +33,7 @@ describe('LlmSessionManager', () => {
     const followUp = sessions.begin({
       sessionId: first.sessionId,
       problemId: 'problem-1',
+      profileKey: 'profile-1',
       initialMessages: [],
       userMessage: 'Explain why.',
       retry: false,

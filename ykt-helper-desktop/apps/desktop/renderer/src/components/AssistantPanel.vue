@@ -133,6 +133,7 @@ interface AiChatSession {
   requestVersion: number;
   lastPrompt: string;
   lastAuto: boolean;
+  requireSession?: boolean;
 }
 
 interface LogRow {
@@ -1477,11 +1478,17 @@ async function requestAiProposal(
     session = aiChatSessions.get(contextId)!;
   }
 
+  // An initial image preparation error may precede session creation.
+  // Even a failed proposal can already be bound to a provider.
+  const last = session.messages.at(-1);
+  if (last && (!retry || last.proposal)) session.requireSession = true;
+
+  let previousReply: AiChatMessage | undefined;
   if (retry) {
-    const latestAssistantIndex = lastAssistantIndex(session.messages);
-    if (latestAssistantIndex >= 0) {
-      session.messages.splice(latestAssistantIndex, 1);
-    }
+    if (last?.role === 'assistant' && last.status !== 'ready')
+      session.messages.pop();
+    const prior = session.messages.at(-1);
+    if (prior?.role === 'assistant') previousReply = prior;
   } else {
     session.messages.push({
       id: nextAiChatMessageId++,
@@ -1529,6 +1536,7 @@ async function requestAiProposal(
       captureCurrentPage:
         !problem && includeInitialContext && session.captureCurrentPage,
       customPrompt: prompt,
+      ...(session.requireSession ? { requireSession: true } : {}),
       sessionId: session.id,
       retry,
       ...(automatic ? {automatic: true} : {}),
@@ -1559,6 +1567,10 @@ async function requestAiProposal(
     if (session.requestVersion !== requestVersion) return;
   }
   pendingMessage.proposal = proposal;
+  if (previousReply && proposal.status === 'ready') {
+    const index = session.messages.indexOf(previousReply);
+    if (index >= 0) session.messages.splice(index, 1);
+  }
   pendingMessage.status = proposal.status;
   pendingMessage.content = proposalResponseText(proposal);
 

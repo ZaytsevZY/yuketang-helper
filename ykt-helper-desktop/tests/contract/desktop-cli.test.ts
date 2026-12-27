@@ -8,6 +8,7 @@ import {
   BrowserEnvironment,
   CliRpcMethod,
   DesktopCliPipePath,
+  type AnswerProposalRequest,
   type YuketangFacade,
 } from '@ykt/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -436,6 +437,20 @@ describe('CLI command parity', () => {
     expect(method).toHaveBeenCalledWith('profile-1');
   });
 
+  it('requires existing context when retrying a named AI session', async () => {
+    const generateAnswerProposal = vi.fn(async (input: unknown) => input);
+    const handler = handlerFor({ generateAnswerProposal });
+    const input = { prompt: 'Explain', sessionId: 'chat', contextId: 'topic' };
+    await handler(CliRpcMethod.AiAsk, input);
+    expect(generateAnswerProposal.mock.calls[0]![0]).not.toHaveProperty(
+      'requireSession',
+    );
+    await handler(CliRpcMethod.AiAsk, { ...input, retry: true });
+    expect(generateAnswerProposal).toHaveBeenLastCalledWith(
+      expect.objectContaining({ requireSession: true, retry: true }),
+    );
+  });
+
   it('synthesises a CLI context id for free-form AI questions', async () => {
     const generateAnswerProposal = vi.fn(async (input: unknown) => input);
     const handler = handlerFor({ generateAnswerProposal });
@@ -464,7 +479,9 @@ describe('CLI command parity', () => {
   );
 
   it('prepares explicitly attached images for AI questions', async () => {
-    const generateAnswerProposal = vi.fn(async (input: unknown) => input);
+    const generateAnswerProposal = vi.fn(
+      async (input: AnswerProposalRequest) => input,
+    );
     const prepareImage = vi.fn(async (url: string) => `prepared:${url}`);
     const handler = createDesktopCliHandler({
       facade: {
@@ -479,20 +496,20 @@ describe('CLI command parity', () => {
       images: ['https://a.test/1.png', 'https://b.test/2.png'],
     });
 
+    expect(prepareImage).not.toHaveBeenCalled();
+    const [request] = generateAnswerProposal.mock.calls[0]!;
+    expect(request.imageSource).toBe('slide');
+    expect(await request.prepareImages!()).toEqual([
+      'prepared:https://a.test/1.png',
+      'prepared:https://b.test/2.png',
+    ]);
     expect(prepareImage).toHaveBeenCalledTimes(2);
-    expect(generateAnswerProposal).toHaveBeenCalledWith(
-      expect.objectContaining({
-        imageUrls: [
-          'prepared:https://a.test/1.png',
-          'prepared:https://b.test/2.png',
-        ],
-        imageSource: 'slide',
-      }),
-    );
   });
 
   it('captures the browser page for AI questions when requested', async () => {
-    const generateAnswerProposal = vi.fn(async (input: unknown) => input);
+    const generateAnswerProposal = vi.fn(
+      async (input: AnswerProposalRequest) => input,
+    );
     const captureCurrentPage = vi.fn(
       async () => 'data:image/png;base64,capture',
     );
@@ -506,13 +523,13 @@ describe('CLI command parity', () => {
       captureCurrentPage: true,
     });
 
+    expect(captureCurrentPage).not.toHaveBeenCalled();
+    const [request] = generateAnswerProposal.mock.calls[0]!;
+    expect(request.imageSource).toBe('browser-page');
+    expect(await request.prepareImages!()).toEqual([
+      'data:image/png;base64,capture',
+    ]);
     expect(captureCurrentPage).toHaveBeenCalledOnce();
-    expect(generateAnswerProposal).toHaveBeenCalledWith(
-      expect.objectContaining({
-        imageUrls: ['data:image/png;base64,capture'],
-        imageSource: 'browser-page',
-      }),
-    );
   });
 
   it('cannot capture the page without desktop capabilities', async () => {

@@ -265,19 +265,19 @@ export class YuketangActiveClient {
   async submit(
     environment: BrowserEnvironment,
     lessonId: string,
-    plan: ActiveSubmissionPlan,
+    submission: ActiveSubmissionPlan | (() => ActiveSubmissionPlan),
   ): Promise<unknown> {
     const adapter = hostAdapterFor(environment);
-    const response = await this.request(
-      environment,
-      {
-        method: 'POST',
-        url: plan.route === 'answer' ? adapter.answerUrl : adapter.retryUrl,
-        headers: {},
-        body: JSON.stringify(plan.payload),
-      },
-      lessonId,
-    );
+    const headers = await this.sessions.headers(environment, lessonId);
+    // Keep the route, payload and receipt check tied to one decision after
+    // loading credentials. Do not await anything else before dispatch.
+    const plan = typeof submission === 'function' ? submission() : submission;
+    const response = await this.send(environment, {
+      method: 'POST',
+      url: plan.route === 'answer' ? adapter.answerUrl : adapter.retryUrl,
+      headers,
+      body: JSON.stringify(plan.payload),
+    });
     const receipt = response.body as {
       code?: unknown;
       success?: unknown;
@@ -360,10 +360,17 @@ export class YuketangActiveClient {
     request: ActiveHttpRequest,
     lessonId?: string,
   ): Promise<ActiveHttpResponse> {
-    const response = await this.#transport.request({
+    return this.send(environment, {
       ...request,
       headers: await this.sessions.headers(environment, lessonId),
     });
+  }
+
+  private async send(
+    environment: BrowserEnvironment,
+    request: ActiveHttpRequest,
+  ): Promise<ActiveHttpResponse> {
+    const response = await this.#transport.request(request);
     await this.sessions.captureResponse(environment, response);
     assertSuccess(response, request);
     return response;

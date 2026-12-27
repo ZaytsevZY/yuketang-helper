@@ -7,6 +7,7 @@ import {
 } from '@ykt/contracts';
 
 import { hostAdapterFor } from './host-adapter.js';
+import { eventKey } from './lesson-event-key.js';
 import { confirmsRetry } from './submission-receipt.js';
 
 export type BrowserLessonObservation =
@@ -882,14 +883,6 @@ function reportSlideId(
     hash = Math.imul(hash, 16_777_619);
   }
   return `report-${lessonId}-${(hash >>> 0).toString(36) || fallbackIndex}`;
-}
-
-function eventKey(value: unknown): string {
-  const message = record(value);
-  const explicit = message?.eventId ?? message?.messageId ?? message?.id;
-  return typeof explicit === 'string' || typeof explicit === 'number'
-    ? String(explicit)
-    : (JSON.stringify(value) ?? String(value));
 }
 
 function record(value: unknown): Record<string, unknown> | null {

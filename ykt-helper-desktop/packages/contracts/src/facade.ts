@@ -31,6 +31,11 @@ import type {
   ClassroomSimulationState,
 } from './events.js';
 
+// Only the main process supplies this callback. IPC inputs remain serializable.
+export interface AnswerProposalRequest extends GenerateAnswerProposalInput {
+  readonly prepareImages?: () => Promise<readonly string[]>;
+}
+
 export interface YuketangFacade {
   getStatus(): Promise<RuntimeStatus>;
   getSettings(): Promise<AppSettings>;
@@ -50,9 +55,7 @@ export interface YuketangFacade {
   runClassroomSimulation(
     action: ClassroomSimulationAction,
   ): Promise<ClassroomSimulationState>;
-  generateAnswerProposal(
-    input: GenerateAnswerProposalInput,
-  ): Promise<AnswerProposal>;
+  generateAnswerProposal(input: AnswerProposalRequest): Promise<AnswerProposal>;
   recognizeSlide(input: RecognizeSlideInput): Promise<GeneratedTextResult>;
   translateText(input: TranslateTextInput): Promise<GeneratedTextResult>;
   getUser(environment: BrowserEnvironment): Promise<UserProfile | null>;

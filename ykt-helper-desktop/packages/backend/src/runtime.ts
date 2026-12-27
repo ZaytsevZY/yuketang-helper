@@ -17,7 +17,7 @@ import {
   type ClassroomSimulationAction,
   type ClassroomSimulationState,
   type ConnectAiProfileInput,
-  type GenerateAnswerProposalInput,
+  type AnswerProposalRequest,
   type GeneratedTextResult,
   type Lesson,
   type LessonEvent,
@@ -200,7 +200,7 @@ class BaselineFacade implements YuketangFacade {
   }
 
   async generateAnswerProposal(
-    input: GenerateAnswerProposalInput,
+    input: AnswerProposalRequest,
   ): Promise<AnswerProposal> {
     const proposal = await this.ai.generateProposal(input);
     await this.storage.appendLog({

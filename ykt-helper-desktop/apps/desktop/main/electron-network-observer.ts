@@ -163,7 +163,7 @@ export class ElectronNetworkObserver {
       this.#cdpRequests.clear();
       this.#cdpResponses.clear();
       this.#receivedBytes.clear();
-      this.#webSockets.clear();
+      this.releaseSockets();
       this.#deepCapture = false;
       if (!this.#manualDetach) {
         this.#deepCaptureError = `深度捕获已断开：${reason}`;
@@ -190,7 +190,20 @@ export class ElectronNetworkObserver {
     this.onDeepStateChanged();
   }
 
+  private releaseSockets(): void {
+    // Chromium may detach without delivering a close event for each socket.
+    for (const requestId of this.#webSockets.keys()) {
+      void this.lessonCollector?.observeWebSocket({
+        requestId: `${this.contents.id}:${requestId}`,
+        direction: 'closed',
+        payload: null,
+      });
+    }
+    this.#webSockets.clear();
+  }
+
   destroy(): void {
+    this.releaseSockets();
     if (this.captureSessionRequests && !this.contents.isDestroyed()) {
       const webRequest = this.contents.session.webRequest;
       webRequest.onBeforeSendHeaders(null);
@@ -374,8 +387,10 @@ export class ElectronNetworkObserver {
       const direction =
         method === 'Network.webSocketFrameSent' ? 'sent' : 'received';
       const payload = params.response?.payloadData ?? null;
+      // Observation may start after webSocketCreated.
+      if (!this.#webSockets.has(requestId)) this.#webSockets.set(requestId, '');
       await this.lessonCollector?.observeWebSocket({
-        requestId,
+        requestId: `${this.contents.id}:${requestId}`,
         direction,
         payload,
       });
@@ -408,7 +423,7 @@ export class ElectronNetworkObserver {
 
     if (method === 'Network.webSocketClosed') {
       await this.lessonCollector?.observeWebSocket({
-        requestId,
+        requestId: `${this.contents.id}:${requestId}`,
         direction: 'closed',
         payload: null,
       });

@@ -61,6 +61,7 @@ import {
 import { WebProbeController } from './web-probe-controller.js';
 import { webProbePage, analyzeInWorker } from './electron-web-probe.js';
 import { NetworkLabController } from './network-lab-controller.js';
+import { retryLessonOcr } from './retry-lesson-ocr.js';
 import { createNetworkRecorderForDesktop } from './network-recorder-factory.js';
 import { isSourceModuleId, sourceModulePath } from './source-modules.js';
 
@@ -461,6 +462,18 @@ function registerIpc(): void {
       assertTrustedIpc(event.sender, event.senderFrame?.url ?? '');
       if (typeof lessonId !== 'string') throw new Error('Invalid lesson id.');
       return lessonCollector?.getCollectionStatus(lessonId) ?? null;
+    },
+  );
+  ipcMain.handle(
+    IpcChannel.RetryLessonOcr,
+    (event, environment: unknown, lessonId: unknown, problemIds: unknown) => {
+      assertTrustedIpc(event.sender, event.senderFrame?.url ?? '');
+      return retryLessonOcr(
+        { environment, lessonId, problemIds },
+        getRuntime(),
+        () => getBrowserController().getState(),
+        (id) => lessonCollector?.getCollectionStatus(id)?.environment,
+      );
     },
   );
   ipcMain.handle(IpcChannel.ValidateAnswer, async (event, input: unknown) => {

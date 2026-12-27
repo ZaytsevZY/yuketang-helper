@@ -7,6 +7,46 @@ import { ElectronNetworkObserver } from '../../apps/desktop/main/electron-networ
 import { DevelopmentNetworkRecorder } from '../../apps/desktop/main/development-network-recorder.js';
 
 describe('Electron classroom network observer', () => {
+  it.each([true, false])(
+    'retires socket bindings on detach, with a creation event: %s',
+    async (created) => {
+      const collector = new BrowserLessonCollector();
+      const watch = () =>
+        collector.watchLesson('standard', '111', null, vi.fn());
+      watch();
+      const contents = new FakeContents();
+      const observer = new ElectronNetworkObserver(
+        contents as never,
+        new NetworkRecorder(),
+        vi.fn(),
+        collector,
+        false,
+      );
+      await observer.start();
+      const emit = (requestId: string, event: string, payloadData = '') =>
+        contents.debugger.emit('message', {}, 'Network.webSocket' + event, {
+          requestId,
+          response: { payloadData },
+        });
+      const hello = '{"op":"hello","lessonid":"111"}';
+      if (created) emit('old', 'Created');
+      emit('old', 'FrameSent', hello);
+      emit('old', 'FrameReceived', 'ping');
+      const status = () => collector.getCollectionStatus('111');
+      expect(status()?.socket).toBe('observed');
+      const lastMessageAt = status()?.lastMessageAt;
+      expect(lastMessageAt).toBeTypeOf('number');
+      contents.debugger.emit('detach', {}, 'target closed');
+      expect(status()).toMatchObject({ socket: 'closed', lastMessageAt });
+      watch();
+      emit('new', 'FrameSent', hello);
+      expect(status()?.socket).toBe('observed');
+      emit('new', 'Closed');
+      expect(status()?.socket).toBe('closed');
+      observer.destroy();
+    },
+  );
+
   it.each([false, true])(
     'collects a PPT response larger than 2 MiB with deep capture %s',
     async (deepCapture) => {

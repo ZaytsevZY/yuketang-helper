@@ -285,7 +285,20 @@ export class AiService {
         !input.automatic || (await this.storage.getSettings()).autoQuestionOcr;
       this.#sessions.assertCurrent(turn);
       const recognized: string[] = [];
-      const vision = supportsAutomaticImages(profile);
+      const imageModel = profile.visionModel || profile.model;
+      const imageModelKey = JSON.stringify([
+        profile.id,
+        profile.providerId,
+        profile.baseUrl,
+        imageModel,
+      ]);
+      // Some services publish only model IDs. Reuse a successful image
+      // request in this session unless discovery explicitly excludes images.
+      const vision =
+        supportsAutomaticImages(profile) ||
+        (turn.imageModelKey === imageModelKey &&
+          !profile.models.find((item) => item.id === imageModel)
+            ?.inputModalities.length);
       const textWithOcr =
         !customQuestion &&
         !vision &&
@@ -317,21 +330,36 @@ export class AiService {
           contextSources.push('problem-ocr:' + problem.id);
         }
       }
+      // Retry the classroom slide, including after a failed first download.
+      // Explicit replacements and image-only sessions keep their own images.
+      const retrySlide =
+        input.retry === true &&
+        !images.length &&
+        (turn.automaticSlide !== undefined || !hasImageMessages(turn.messages));
+      let automaticSlide: LlmTurn['automaticSlide'];
       if (
         !customQuestion &&
-        turn.isNewSession &&
+        (turn.isNewSession || retrySlide) &&
         !textWithOcr &&
         (vision || images.length)
       ) {
+        // An interrupted first download must not turn the attachments into
+        // the entire question. A slide-less result clears this on replacement.
+        if (turn.isNewSession && images.length)
+          this.#sessions.expectSlide(turn, images);
         const image = await this.problemImage?.(problem);
         await assertActiveProfile();
         this.#sessions.assertCurrent(turn);
+        if (!image && turn.automaticSlide)
+          throw new Error('原课件图片已失效，请重新加载后重试。');
         if (image) {
+          const extras = turn.automaticSlide?.extraImages ?? images;
           images.splice(
             0,
             images.length,
-            ...[...new Set([image, ...images])].slice(0, 6),
+            ...[...new Set([image, ...extras])].slice(0, 6),
           );
+          automaticSlide = { extraImages: images.slice(1) };
           contextSources.push('problem-slide:' + problem.slideId);
           const cached = allowOcr
             ? await this.problemOcr?.text(problem, recipeFor(profile))
@@ -370,13 +398,15 @@ export class AiService {
           }
         }
       }
+      // Only a fresh request with explicit images can override unknown image
+      // support. Old images cannot supply a missing prompt to a text model.
+      const attachImages = refreshContext && images.length > 0 && !textWithOcr;
       if (
         !customQuestion &&
         !vision &&
-        (!images.length || textWithOcr) &&
+        !attachImages &&
         !recognized.length &&
-        !reuseTranscript &&
-        !hasImageMessages(turn.messages)
+        !reuseTranscript
       ) {
         if (missingPrompt)
           throw new Error(
@@ -403,9 +433,11 @@ export class AiService {
                 turn.initialUserMessage,
                 recognized,
               ),
+          automaticSlide,
+          attachImages ? imageModelKey : undefined,
         );
       }
-      if (textWithOcr && hasImageMessages(turn.messages))
+      if (!vision && !attachImages && hasImageMessages(turn.messages))
         throw new Error('当前会话包含旧图片，请新建对话后使用纯文本模型。');
       // Follow-ups retain images in the conversation even without new imageUrls.
       model = hasImageMessages(turn.messages)

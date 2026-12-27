@@ -59,6 +59,9 @@ export class ActiveLessonService {
     publishedProblemIds: [],
     lastEvent: '尚未启动',
   };
+  readonly #simulationNoticeTimes = new Map<string, number>();
+  #simulationQueue: Promise<unknown> = Promise.resolve();
+  #simulationRound = 0;
 
   constructor(
     private readonly client: YuketangActiveClient,
@@ -123,6 +126,12 @@ export class ActiveLessonService {
     environment: BrowserEnvironment,
     lessonId: string,
   ): Promise<BrowserEnvironment> {
+    if (isClassroomSimulationLesson(lessonId)) {
+      throw new YuketangError({
+        code: ErrorCode.InvalidArgument,
+        message: '模拟课堂不能作为线上课堂连接。',
+      });
+    }
     const remote =
       this.#remoteLessons.get(lessonId) ??
       this.archivedLessonForBrowserCollection(lessonId);
@@ -200,6 +209,37 @@ export class ActiveLessonService {
         code: ErrorCode.InvalidArgument,
         message: validation.issues.join('; '),
       });
+    }
+    this.assertSimulationTarget(input, problem.lessonId);
+    // Simulated answers use the same validation and routing, but never a client.
+    if (isClassroomSimulationLesson(problem.lessonId)) {
+      const session = this.repository.getSession(problem.lessonId);
+      if (
+        session?.lesson.status !== 'active' ||
+        this.#simulation.status !== 'active' ||
+        problem.status === 'locked'
+      ) {
+        throw new YuketangError({
+          code: ErrorCode.Conflict,
+          message: '模拟课堂未进行或题目尚未发布。',
+        });
+      }
+      const now = this.clock.now();
+      const { route } = planSubmission({
+        problem,
+        answer: validation.normalizedAnswer,
+        now,
+        startTime: problem.unlockedAt,
+        endTime: problem.deadlineAt,
+        forceRetry: input.forceRetry === true || problem.status === 'expired',
+      });
+      session.answerProblem(problem.id, validation.normalizedAnswer);
+      return {
+        problemId: problem.id,
+        status: 'submitted',
+        route,
+        submittedAt: new Date(now).toISOString(),
+      };
     }
     const environment = this.#environments.get(problem.lessonId);
     if (!environment) {
@@ -299,7 +339,57 @@ export class ActiveLessonService {
     return { ...this.#simulation };
   }
 
-  async runSimulation(
+  // Older callers may omit lessonId. Never let insertion order choose
+  // between a simulated problem and a real one with the same ID.
+  private assertSimulationTarget(
+    input: { problemId: string; lessonId?: string },
+    resolved: string,
+  ): void {
+    const simulated = this.repository
+      .getSession(simulationLessonId)
+      ?.problems.has(input.problemId);
+    if (!simulated && input.lessonId !== simulationLessonId) return;
+    const ambiguous =
+      input.lessonId === undefined
+        ? this.repository
+            .listLessons()
+            .some(
+              ({ id }) =>
+                id !== simulationLessonId &&
+                this.repository.getSession(id)?.problems.has(input.problemId),
+            )
+        : input.lessonId !== resolved;
+    if (ambiguous)
+      throw new YuketangError({
+        code: ErrorCode.Conflict,
+        message: '模拟题与课堂题目无法区分，请核对所属课堂。',
+      });
+  }
+
+  simulationRoundFor(input: {
+    problemId: string;
+    lessonId?: string;
+  }): number | undefined {
+    if (input.lessonId !== undefined && input.lessonId !== simulationLessonId)
+      return undefined;
+    const session = this.repository.getSession(simulationLessonId);
+    return session?.problems.has(input.problemId)
+      ? this.#simulationRound
+      : undefined;
+  }
+
+  runSimulation(
+    action: ClassroomSimulationAction,
+  ): Promise<ClassroomSimulationState> {
+    // A late notice or state update from an earlier action must not outlive reset.
+    const next = this.#simulationQueue.then(() =>
+      this.applySimulationAction(action),
+    );
+    this.#simulationQueue = next.catch(() => {});
+    return next;
+  }
+
+  private async applySimulationAction(
     action: ClassroomSimulationAction,
   ): Promise<ClassroomSimulationState> {
     if (action === 'reset') {
@@ -513,6 +603,10 @@ export class ActiveLessonService {
       occurredAt: this.clock.now(),
       presentation,
     });
+    if (isClassroomSimulationLesson(lessonId)) {
+      this.onPresentation(presentation);
+      return;
+    }
     await this.storage.putDocument({
       key: `${environment}:presentation:${presentation.id}`,
       kind: 'presentation',
@@ -768,15 +862,20 @@ export class ActiveLessonService {
   }
 
   private async resetSimulation(): Promise<void> {
-    for (const key of this.#noticeTimes.keys()) {
-      if (key.includes(simulationLessonId)) this.#noticeTimes.delete(key);
-    }
-    this.repository.upsertLesson({
+    this.#simulationRound++;
+    this.#simulationNoticeTimes.clear();
+    this.#pendingUnlocks.delete(simulationLessonId);
+    this.#pendingPublishes.delete(simulationLessonId);
+    const session = this.repository.upsertLesson({
       id: simulationLessonId,
       title: '本地课堂模拟',
       status: 'active',
     });
-    this.#environments.set(simulationLessonId, 'standard');
+    // Normal presentation refreshes intentionally preserve answers and timers.
+    session.presentations.clear();
+    session.slides.clear();
+    session.problems.clear();
+    session.problemStates.clear();
     await this.applyPresentation('standard', simulationLessonId, {
       id: 'simulation-presentation',
       lessonId: simulationLessonId,
@@ -837,15 +936,26 @@ export class ActiveLessonService {
   }
 
   private emitNotice(notice: ClassroomNotice): void {
-    const previous = this.#noticeTimes.get(notice.dedupeKey);
+    const times = isClassroomSimulationLesson(notice.lessonId)
+      ? this.#simulationNoticeTimes
+      : this.#noticeTimes;
+    const previous = times.get(notice.dedupeKey);
     if (
       previous !== undefined &&
       notice.occurredAt - previous < noticeDedupeWindow
     ) {
       return;
     }
-    this.#noticeTimes.set(notice.dedupeKey, notice.occurredAt);
-    this.onNotice(notice);
+    times.set(notice.dedupeKey, notice.occurredAt);
+    // The renderer also deduplicates notices. Do not suppress a new round.
+    this.onNotice(
+      times === this.#simulationNoticeTimes
+        ? {
+            ...notice,
+            dedupeKey: `simulation:${this.#simulationRound}:${notice.dedupeKey}`,
+          }
+        : notice,
+    );
   }
 }
 

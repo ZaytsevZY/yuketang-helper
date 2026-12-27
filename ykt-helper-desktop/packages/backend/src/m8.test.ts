@@ -139,6 +139,131 @@ describe('M8 LLM workflow', () => {
     await runtime.stop();
   });
 
+  it('keeps AI prompts, validation and follow-ups scoped to the selected classroom', async () => {
+    const provider = new FixtureProvider();
+    const runtime = createBackendRuntime({ aiProviders: [provider] });
+    await runtime.start();
+    try {
+      await runtime.facade.connectAiProfile({
+        providerId: provider.id,
+        baseUrl: 'https://fixture.example/v1',
+        apiKey: 'fixture-key',
+      });
+      for (const lessonId of ['old', 'new']) {
+        runtime.lessons
+          .upsertLesson({ id: lessonId, title: lessonId, status: 'active' })
+          .upsertProblem({
+            id: 'same',
+            lessonId,
+            presentationId: 'deck',
+            slideId: 'slide',
+            type: ProblemType.SingleChoice,
+            prompt: lessonId + ' prompt',
+            options: lessonId === 'new' ? ['One', 'Two'] : ['One'],
+            blanks: [],
+            result: null,
+          });
+      }
+      const request = { problemId: 'same', sessionId: 'chat' };
+      await expect(
+        runtime.facade.generateAnswerProposal(request),
+      ).rejects.toThrow('多个课堂');
+      const proposal = await runtime.facade.generateAnswerProposal({
+        ...request,
+        lessonId: 'new',
+      });
+      expect(proposal).toMatchObject({
+        lessonId: 'new',
+        status: 'ready',
+        answer: ['B'],
+      });
+      expect(provider.lastPrompt).toContain('new prompt');
+      expect(provider.lastPrompt).not.toContain('old prompt');
+      const followUp = await runtime.facade.generateAnswerProposal({
+        ...request,
+        lessonId: 'old',
+        customPrompt: 'explain',
+      });
+      expect(followUp).toMatchObject({
+        status: 'failed',
+        failureReason: expect.stringContaining('AI 会话'),
+      });
+      expect(provider.lastPrompt).not.toContain('explain');
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  it('rejects a changed question during generation and before adopting a ready proposal', async () => {
+    const provider = new FixtureProvider();
+    const activeClient = new YuketangActiveClient({
+      credentials: {
+        load: async () => ({
+          cookieHeader: '',
+          bearerToken: null,
+          userId: null,
+        }),
+      },
+      transport: {
+        request: async () => {
+          throw new Error('Unexpected request');
+        },
+      },
+    });
+    const runtime = createBackendRuntime({
+      activeClient,
+      aiProviders: [provider],
+    });
+    await runtime.start();
+    try {
+      await runtime.facade.connectAiProfile({
+        providerId: provider.id,
+        baseUrl: 'https://fixture.example/v1',
+        apiKey: 'fixture-key',
+      });
+      const lesson = runtime.lessons.upsertLesson({
+        id: 'lesson',
+        title: 'Class',
+        status: 'active',
+      });
+      const question = {
+        id: 'same',
+        lessonId: 'lesson',
+        presentationId: 'deck',
+        slideId: 'page',
+        type: ProblemType.SingleChoice,
+        prompt: 'Original',
+        options: ['One', 'Two'],
+        blanks: [],
+        result: null,
+      };
+      lesson.upsertProblem(question);
+      const input = { lessonId: 'lesson', problemId: 'same' };
+      const ready = await runtime.facade.generateAnswerProposal(input);
+      expect(ready.status).toBe('ready');
+      const complete = provider.complete.bind(provider);
+      provider.complete = (request) => {
+        lesson.upsertProblem({ ...question, options: ['Two', 'One'] });
+        return complete(request);
+      };
+      expect(await runtime.facade.generateAnswerProposal(input)).toMatchObject({
+        status: 'failed',
+        failureReason: expect.stringContaining('题面已变化'),
+      });
+      await expect(
+        runtime.facade.submitAnswer({
+          ...input,
+          answer: 'B',
+          proposalId: ready.id,
+          confirmedBy: 'user',
+        }),
+      ).rejects.toThrow('题面已变化');
+      expect(lesson.problems.get('same')?.result).toBeNull();
+    } finally {
+      await runtime.stop();
+    }
+  });
+
   it('keeps manual problem workflows available without an AI profile', async () => {
     const lessons = new InMemoryLessonRepository();
     const session = lessons.upsertLesson({

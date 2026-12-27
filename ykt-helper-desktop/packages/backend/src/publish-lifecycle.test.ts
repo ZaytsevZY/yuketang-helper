@@ -5,6 +5,61 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createBackendRuntime } from './runtime.js';
 
 describe('classroom publish lifecycle', () => {
+  it.each(['before', 'after'] as const)(
+    'binds scalar and object publishes received %s loading without using the event id or unlocking the problem',
+    async (arrival) => {
+      const fixture = await createFixture();
+      if (arrival === 'after') await fixture.loadPresentation();
+      await fixture.receive({ op: 'publishproblem', problem: '11' });
+      await fixture.receive({
+        op: 'publishproblem',
+        id: '12',
+        problem: { id: 11 },
+      });
+      if (arrival === 'before') await fixture.loadPresentation();
+      expect(
+        fixture.notices.map((n) => [n.kind, n.lessonId, n.problemId]),
+      ).toEqual([
+        ['assessment-publish', '7', '11'],
+        ['problem-start', '7', '11'],
+      ]);
+      expect(fixture.notices[1]?.detail).toBe('Question 11');
+      if (arrival === 'after')
+        expect(fixture.notices[0]?.detail).toBe('Question 11');
+      expect(await fixture.runtime.facade.getProblem('11')).toMatchObject({
+        status: 'locked',
+      });
+      await fixture.receive({ op: 'unlockproblem', id: '12', problem: 11 });
+      expect(fixture.notices).toHaveLength(2);
+      expect(await fixture.runtime.facade.getProblem('11')).toMatchObject({
+        status: 'available',
+      });
+      await fixture.receive({
+        op: 'publishproblem',
+        id: '11',
+        data: { problem: { id: 12 } },
+      });
+      expect(fixture.notices.at(-1)).toMatchObject({
+        kind: 'problem-start',
+        problemId: '12',
+        detail: 'Question 12',
+      });
+    },
+  );
+
+  it('ignores mismatched lesson ids and never binds a quiz id to a loaded problem', async () => {
+    const fixture = await createFixture();
+    await fixture.receive({ op: 'publishproblem', lessonid: 8, problem: 11 });
+    await fixture.receive({
+      op: 'publishproblem',
+      problem: { lesson_id: 8, id: 12 },
+    });
+    await fixture.receive({ op: 'publishquiz', quiz: { id: 11 } });
+    await fixture.loadPresentation();
+    expect(fixture.notices.map((n) => n.kind)).toEqual(['assessment-publish']);
+    expect(fixture.notices[0]?.problemId).toBeUndefined();
+  });
+
   it('discards pending publishes when the lesson ends before the presentation loads', async () => {
     const fixture = await createFixture();
     await fixture.publish('11');
@@ -127,6 +182,7 @@ async function createFixture() {
   return {
     runtime,
     notices,
+    receive,
     publish: (problemId: string) =>
       receive({ op: 'probleminfo', problemid: problemId }),
     finish: () => receive({ op: 'lessonfinished' }),

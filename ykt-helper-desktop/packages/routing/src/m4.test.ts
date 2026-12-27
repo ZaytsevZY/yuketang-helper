@@ -209,6 +209,55 @@ describe('M4 active routing', () => {
     expect(sockets[1]?.closed).toBe(true);
   });
 
+  it('keeps distinct events sharing a problem id on both websocket paths', async () => {
+    const browser: unknown[] = [];
+    const active: unknown[] = [];
+    const collector = new BrowserLessonCollector();
+    collector.watchLesson('standard', '7', null, (event) => {
+      if (event.type === 'message') browser.push(event.message);
+    });
+    await collector.observeWebSocket({
+      requestId: 'ws',
+      direction: 'sent',
+      payload: JSON.stringify({ op: 'hello', lessonid: 7 }),
+    });
+    const socket = new FakeSocket();
+    const manager = new LessonWebSocketManager(() => socket);
+    manager.connect({
+      environment: BrowserEnvironment.Standard,
+      lessonId: '7',
+      lessonToken: 'fixture',
+      userId: null,
+      onMessage: (message) => active.push(message),
+    });
+    const publish = { op: 'publishproblem', id: 11, problem: 11 };
+    const unlock = { ...publish, op: 'unlockproblem' };
+    const second = { ...publish, problem: 12 };
+    const event = { ...publish, eventId: 'event' };
+    const message = { ...publish, messageId: 'message' };
+    for (const frame of [
+      publish,
+      publish,
+      unlock,
+      second,
+      event,
+      { ...event, problem: 13 },
+      message,
+      { ...message, problem: 14 },
+    ]) {
+      const payload = JSON.stringify(frame);
+      socket.message(payload);
+      await collector.observeWebSocket({
+        requestId: 'ws',
+        direction: 'received',
+        payload,
+      });
+    }
+    manager.closeAll();
+    expect(browser).toEqual([publish, unlock, second, event, message]);
+    expect(active).toEqual(browser);
+  });
+
   it('marks and redacts active HTTP traffic in the shared recorder', async () => {
     const recorder = new NetworkRecorder();
     const transport = new FetchHttpTransport(

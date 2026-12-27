@@ -7,6 +7,7 @@ import {
 } from '@ykt/contracts';
 
 import { hostAdapterFor } from './host-adapter.js';
+import { eventKey } from './lesson-event-key.js';
 import { confirmsRetry } from './submission-receipt.js';
 
 export type BrowserLessonObservation =
@@ -173,6 +174,9 @@ export class BrowserLessonCollector {
     presentationId: string | null,
     listener: LessonWatch['listener'],
   ): void {
+    const previous = this.#lessons.get(lessonId);
+    if (previous && previous.environment !== environment)
+      this.unwatchLesson(lessonId);
     this.#lessons.set(lessonId, {
       status: {
         lessonId,
@@ -420,9 +424,11 @@ export class BrowserLessonCollector {
 
     if (input.direction === 'sent') {
       const lessonId = helloLessonId(message);
-      if (lessonId && this.#lessons.has(lessonId)) {
+      if (!lessonId) return;
+      // A new hello supersedes the old binding even if we do not watch its destination.
+      if (this.#lessons.has(lessonId))
         this.#socketLessons.set(input.requestId, lessonId);
-      }
+      else this.#socketLessons.delete(input.requestId);
       return;
     }
 
@@ -877,14 +883,6 @@ function reportSlideId(
     hash = Math.imul(hash, 16_777_619);
   }
   return `report-${lessonId}-${(hash >>> 0).toString(36) || fallbackIndex}`;
-}
-
-function eventKey(value: unknown): string {
-  const message = record(value);
-  const explicit = message?.eventId ?? message?.messageId ?? message?.id;
-  return typeof explicit === 'string' || typeof explicit === 'number'
-    ? String(explicit)
-    : (JSON.stringify(value) ?? String(value));
 }
 
 function record(value: unknown): Record<string, unknown> | null {

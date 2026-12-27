@@ -30,7 +30,7 @@ import {
 } from '../workflows/lesson-state-machine.js';
 import { AnswerService, planSubmission } from './answer-service.js';
 import { ProblemService } from './problem-service.js';
-import { getRealtimeEvent, findEntity, firstText } from './classroom-events.js';
+import { getRealtimeEvent } from './classroom-events.js';
 
 const simulationLessonId = 'local-classroom-simulator';
 const noticeDedupeWindow = 60_000;
@@ -193,7 +193,7 @@ export class ActiveLessonService {
   }
 
   async submitAnswer(input: AnswerInput): Promise<SubmissionResult> {
-    const problem = this.#problems.getProblem(input.problemId);
+    const problem = this.#problems.getProblem(input.problemId, input.lessonId);
     const validation = this.#problems.validateAnswer(input);
     if (!validation.valid || !validation.normalizedAnswer) {
       throw new YuketangError({
@@ -433,7 +433,7 @@ export class ActiveLessonService {
       }
       return;
     }
-    const event = getRealtimeEvent(message);
+    const event = getRealtimeEvent(message, lessonId);
     if (!event) return;
     if (event.kind === 'lessonfinished') {
       this.#pendingUnlocks.delete(lessonId);
@@ -486,15 +486,19 @@ export class ActiveLessonService {
     }
     if (event.kind === 'publish') {
       if (session.lesson.status === 'ended') return;
+      const { problemId } = event.notice;
+      const problem = problemId ? session.problems.get(problemId) : undefined;
       this.emitNotice({
         ...event.notice,
+        ...(problem?.lessonId === lessonId && problem.prompt
+          ? { detail: problem.prompt }
+          : {}),
         lessonId,
         occurredAt: this.clock.now(),
       });
 
-      // For assessment publishes, try to apply the problem to session
-      if (event.notice.kind === 'assessment-publish' && event.rawMessage) {
-        await this.applyProblemFromPublish(machine, lessonId, event.rawMessage);
+      if (problemId) {
+        await this.applyProblemFromPublish(machine, lessonId, problemId);
       }
       return;
     }
@@ -632,12 +636,21 @@ export class ActiveLessonService {
       message: '已从官方课堂收集题目事件。',
       details: { lessonId, problemId },
     });
+    this.emitProblemStart(lessonId, problemId, problem.prompt);
+  }
+
+  private emitProblemStart(
+    lessonId: string,
+    problemId: string,
+    prompt: string,
+  ): void {
     this.emitNotice({
       kind: 'problem-start',
       lessonId,
-      dedupeKey: `problem-start:${lessonId}:${problemId}`,
+      problemId,
+      dedupeKey: `problem-start:${JSON.stringify([lessonId, problemId])}`,
       title: '习题已发布',
-      detail: problem.prompt || '教师开启了一道可作答的习题',
+      detail: prompt || '教师开启了一道可作答的习题',
       occurredAt: this.clock.now(),
     });
   }
@@ -645,25 +658,14 @@ export class ActiveLessonService {
   private async applyProblemFromPublish(
     machine: LessonStateMachine,
     lessonId: string,
-    message: Record<string, unknown>,
+    problemId: string,
   ): Promise<void> {
     // Recheck for each replayed event: the lesson may end between awaits.
     if (machine.session.lesson.status === 'ended') return;
 
-    const problemId =
-      firstText(message, ['problemId', 'problem_id', 'problemid', 'id']) ||
-      firstText(findEntity(message), [
-        'problemId',
-        'problem_id',
-        'problemid',
-        'id',
-      ]);
-
-    if (!problemId) return;
-
     const problem = machine.session.problems.get(problemId);
     if (!problem) {
-      this.deferPublish(lessonId, problemId, message);
+      if (!this.deferPublish(lessonId, problemId)) return;
       await this.storage.appendLog({
         level: 'info',
         scope: 'lesson',
@@ -673,21 +675,15 @@ export class ActiveLessonService {
       return;
     }
 
-    machine.apply({
+    const result = machine.apply({
       type: 'problem.published',
       lessonId,
       occurredAt: this.clock.now(),
       problem,
     });
+    if (!result.applied) return;
 
-    this.emitNotice({
-      kind: 'problem-start',
-      lessonId,
-      dedupeKey: `problem-start:${lessonId}:${problemId}`,
-      title: '习题已发布',
-      detail: problem.prompt || '教师开启了一道可作答的习题',
-      occurredAt: this.clock.now(),
-    });
+    this.emitProblemStart(lessonId, problemId, problem.prompt);
 
     await this.storage.appendLog({
       level: 'info',
@@ -729,17 +725,12 @@ export class ActiveLessonService {
     if (pending.size === 0) this.#pendingUnlocks.delete(lessonId);
   }
 
-  private deferPublish(
-    lessonId: string,
-    problemId: string,
-    message: Record<string, unknown>,
-  ): void {
-    const pending = this.#pendingPublishes.get(lessonId);
-    if (pending) {
-      pending.push({ ...message });
-    } else {
-      this.#pendingPublishes.set(lessonId, [{ ...message }]);
-    }
+  private deferPublish(lessonId: string, problemId: string): boolean {
+    const pending = this.#pendingPublishes.get(lessonId) ?? [];
+    if (pending.some((item) => item.problemId === problemId)) return false;
+    pending.push({ problemId });
+    this.#pendingPublishes.set(lessonId, pending);
+    return true;
   }
 
   private async replayPendingPublishes(lessonId: string): Promise<void> {
@@ -749,8 +740,9 @@ export class ActiveLessonService {
     const session = this.repository.getSession(lessonId);
     if (!session) return;
     const machine = new LessonStateMachine(session, this.clock);
-    for (const message of pending) {
-      await this.applyProblemFromPublish(machine, lessonId, message);
+    for (const { problemId } of pending) {
+      if (typeof problemId === 'string')
+        await this.applyProblemFromPublish(machine, lessonId, problemId);
     }
   }
 

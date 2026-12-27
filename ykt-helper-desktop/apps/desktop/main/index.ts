@@ -805,6 +805,8 @@ function assertAnswerInput(value: unknown): asserts value is AnswerInput {
       ));
   if (
     typeof input.problemId !== 'string' ||
+    (input.lessonId !== undefined &&
+      (typeof input.lessonId !== 'string' || !input.lessonId.trim())) ||
     !validAnswer ||
     (input.forceRetry !== undefined && typeof input.forceRetry !== 'boolean') ||
     (input.allowOcrMappingMismatch !== undefined &&

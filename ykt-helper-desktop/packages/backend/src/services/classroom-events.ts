@@ -8,7 +8,6 @@ type RealtimeEvent =
   | {
       kind: 'publish';
       notice: Omit<ClassroomNotice, 'lessonId' | 'occurredAt'>;
-      rawMessage?: Record<string, unknown>;
     }
   | null;
 
@@ -25,6 +24,7 @@ const publishAction = /^(send|publish|open|start|release)/;
 const assessmentPublishAction = /^(send|publish|start|release)/;
 const coursewarePublishAction = /^(send|publish|release)/;
 const nestedKeys = ['data', 'payload', 'result', 'content'];
+const problemKeys = ['problemId', 'problem_id', 'problemid', 'prob', 'problem'];
 const entityKeys = [
   'quiz',
   'exam',
@@ -41,6 +41,7 @@ const entityKeys = [
 
 export function getRealtimeEvent(
   message: Record<string, unknown>,
+  lessonId?: string,
 ): RealtimeEvent {
   const op = normalizeOp(message);
   if (op === 'fetchtimeline') {
@@ -76,17 +77,21 @@ export function getRealtimeEvent(
   const category = publishCategory(op);
   if (!category) return null;
   const entity = findEntity(message);
+  const problemId =
+    category === 'assessment' ? publishedProblemId(message, op, lessonId) : '';
+  if (problemId === null) return null;
   const id =
+    problemId ||
     firstText(entity, identifierKeys) ||
     findNestedText(message, identifierKeys) ||
     op;
   const detail =
     firstText(entity, ['title', 'name', 'subject', 'label', 'body']) ||
     firstText(message, ['title', 'name', 'subject', 'label']) ||
-    '教师发布了新的课堂内容';
+    (problemId ? '教师发布了一道习题' : '教师发布了新的课堂内容');
   const kind = `${category}-publish` as const;
   const title = {
-    assessment: '考试/测试题组已发布',
+    assessment: problemId ? '习题已发布' : '考试/测试题组已发布',
     courseware: '课件已发布',
     other: '课堂内容已发布',
   }[category];
@@ -94,12 +99,66 @@ export function getRealtimeEvent(
     kind: 'publish',
     notice: {
       kind,
-      dedupeKey: `${category}:${id}`,
+      ...(problemId ? { problemId } : {}),
+      dedupeKey:
+        category === 'assessment'
+          ? `assessment:${JSON.stringify([lessonId, problemId ? 'problem' : 'group', id])}`
+          : `${category}:${id}`,
       title,
       detail,
     },
-    ...(category === 'assessment' ? { rawMessage: message } : {}),
   };
+}
+
+function scalarId(value: unknown): string {
+  if (typeof value === 'string') return value.trim();
+  return Number.isSafeInteger(value) ? String(value) : '';
+}
+
+// A publish can carry an event id, a quiz id and a problem id at once.
+// Only a single unambiguous problem should produce a problem-start notice.
+function publishedProblemId(
+  message: Record<string, unknown>,
+  op: string,
+  lessonId?: string,
+): string | null {
+  const sources = new Set([message]);
+  const ids = new Set<string>();
+  const nestedIds = new Set<string>();
+  // Bare "id" is a legacy format for individual problems only.
+  let bareId = /^(probleminfo|(send|publish|start|release)problem)$/.test(op);
+  for (const source of sources) {
+    if (source !== message && 'id' in source)
+      nestedIds.add(scalarId(source.id));
+    for (const key of ['lessonId', 'lessonid', 'lesson_id']) {
+      if (lessonId && source[key] != null && scalarId(source[key]) !== lessonId)
+        return null;
+    }
+    for (const key of problemKeys) {
+      const id = scalarId(source[key]);
+      if (id) ids.add(id);
+    }
+    const problem = record(source.problem);
+    if (problem && !problemKeys.some((key) => key in problem)) {
+      const id = scalarId(problem.id);
+      if (id) ids.add(id);
+    }
+    for (const key of Object.keys(source)) {
+      if (key !== 'id' && publishIdentifiers.has(normalizeKey(key)))
+        bareId = false;
+      if (coursewareMarkers.includes(key)) continue;
+      const wrapper = nestedKeys.includes(key);
+      if (!wrapper && !entityKeys.includes(key)) continue;
+      const nested = source[key];
+      for (const item of wrapper && Array.isArray(nested) ? nested : [nested]) {
+        const child = record(item);
+        if (child) sources.add(child);
+      }
+    }
+  }
+  if (ids.size === 1) return [...ids][0]!;
+  if (!bareId || nestedIds.size > 1) return '';
+  return [...nestedIds][0] ?? scalarId(message.id);
 }
 
 function publishCategory(
@@ -168,6 +227,23 @@ const identifierKeys = [
   'activityId',
   'activity_id',
 ];
+function normalizeKey(key: string): string {
+  return key.replaceAll('_', '').toLowerCase();
+}
+
+const publishIdentifiers = new Set(
+  [
+    ...identifierKeys,
+    ...entityKeys,
+    ...problemKeys,
+    'paperId',
+    'problemGroupId',
+    'problemIds',
+    'problems',
+    'problemList',
+    'groupId',
+  ].map(normalizeKey),
+);
 
 export function firstText(
   source: Record<string, unknown>,

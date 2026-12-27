@@ -577,8 +577,8 @@ class BaselineFacade implements YuketangFacade {
     return this.routing.events(id);
   }
 
-  async getProblem(id: string): Promise<ProblemContext> {
-    return this.withOcr(this.problems.getProblem(id));
+  async getProblem(id: string, lessonId?: string): Promise<ProblemContext> {
+    return this.withOcr(this.problems.getProblem(id, lessonId));
   }
 
   private withOcr(problem: ProblemContext): ProblemContext {
@@ -653,17 +653,35 @@ class BaselineFacade implements YuketangFacade {
           if (proposal && !input.confirmedBy) {
             throw new Error('采用 AI 建议提交时必须明确确认主体。');
           }
-          const result = await this.activeLessons!.submitAnswer(input);
-          if (!proposal || result.status !== 'submitted') return result;
-          const submittedAnswer =
-            this.problems.validateAnswerFormat(input).normalizedAnswer;
-          if (!submittedAnswer) return result;
+          if (!proposal) return this.activeLessons!.submitAnswer(input);
+          // An old proposal without classroom metadata also needs a unique ID.
+          const current = this.problems.getProblem(
+            input.problemId,
+            input.lessonId,
+          );
+          const { lessonId } = current;
+          const proposalLessonId =
+            proposal.lessonId ??
+            this.problems.getProblem(proposal.problemId).lessonId;
+          if (proposalLessonId !== lessonId)
+            throw new Error('AI 建议与当前课堂不匹配。');
+          if (
+            proposal.problemRevision !== undefined &&
+            proposal.problemRevision !== this.problems.revision(current)
+          )
+            throw new Error('AI 建议对应的题面已变化，请重新分析。');
+          const scoped = { ...input, lessonId };
+          const result = await this.activeLessons!.submitAnswer(scoped);
+          if (result.status !== 'submitted') return result;
           try {
+            const submittedAnswer =
+              this.problems.validateAnswerFormat(scoped).normalizedAnswer;
+            if (!submittedAnswer) return result;
             return {
               ...result,
               proposalOutcome: await this.ai.recordOutcome(
                 proposal,
-                input,
+                scoped,
                 submittedAnswer,
                 result.submittedAt,
               ),

@@ -654,6 +654,31 @@ it('ignores late navigation after another request and never auto-sends a targete
   expect(api.submitAnswer).not.toHaveBeenCalled();
 });
 
+it('starts a fresh chat after the service rejects an old session', async () => {
+  const { panel, problem, api } = setupPanel({});
+  panel.selectedProblemId.value = problem.id;
+  await nextTick();
+  await panel.analyzeProblem(false);
+  const previous = panel.currentAiSession.value;
+  api.generateAnswerProposal.mockResolvedValueOnce({
+    ...previous.messages.at(-1).proposal,
+    status: 'failed',
+    failureReason: 'AI 服务已切换，请新建对话，历史消息未发送。',
+    answer: null,
+    rawText: '',
+  });
+  panel.aiChatDraft.value = 'previous follow-up';
+  await panel.sendAiFollowUp();
+  expect(previous.messages.at(-1).status).toBe('failed');
+  expect(panel.aiRequestPending.value).toBe(false);
+  panel.startNewAiChat();
+  expect(panel.currentAiSession.value).toBeUndefined();
+  await panel.analyzeProblem(false);
+  expect(panel.currentAiSession.value.id).not.toBe(previous.id);
+  expect(panel.currentAiSession.value.messages.at(-1).status).toBe('ready');
+  expect(api.submitAnswer).not.toHaveBeenCalled();
+});
+
 it('isolates AI sessions when two lessons reuse a problem ID', async () => {
   const { panel, problem, api } = setupPanel({});
   panel.selectedProblemId.value = problem.id;

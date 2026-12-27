@@ -207,13 +207,12 @@ function registerIpc(): void {
       assertTrustedIpc(event.sender, event.senderFrame?.url ?? '');
       assertGenerateProposalInput(input);
       const requestedImageUrls = input.imageUrls ?? [];
-      const imageUrls = requestedImageUrls.length
-        ? await Promise.all(
-            requestedImageUrls.map((url) => prepareAiImage(url)),
-          )
+      const prepareImages = requestedImageUrls.length
+        ? () =>
+            Promise.all(requestedImageUrls.map((url) => prepareAiImage(url)))
         : input.captureCurrentPage === true
-          ? [await getBrowserController().captureCurrentPage()]
-          : [];
+          ? async () => [await getBrowserController().captureCurrentPage()]
+          : undefined;
       return getRuntime().facade.generateAnswerProposal({
         ...(input.lessonId ? { lessonId: input.lessonId } : {}),
         ...(input.problemId === undefined
@@ -222,9 +221,9 @@ function registerIpc(): void {
         ...(input.contextId === undefined
           ? {}
           : { contextId: input.contextId }),
-        imageUrls,
-        ...(imageUrls.length
+        ...(prepareImages
           ? {
+              prepareImages,
               imageSource: requestedImageUrls.length
                 ? (input.imageSource ?? 'slide')
                 : 'browser-page',

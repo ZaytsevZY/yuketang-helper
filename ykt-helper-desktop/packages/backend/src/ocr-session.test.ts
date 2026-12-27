@@ -106,6 +106,281 @@ async function setup(
   };
 }
 
+describe('AI session profile changes', () => {
+  const other = { baseUrl: 'https://example.test/v1', apiKey: 'fixture-b' };
+
+  it.each(['settings', 'capture', 'credential'])(
+    'rejects a reused ID when the endpoint changes during %s',
+    async (pause) => {
+      const { runtime, requests, generate } = await setup(async ({ model }) =>
+        model === 'ocr' ? 'OCR' : answer,
+      );
+      const started = deferred<void>();
+      const resume = deferred<void>();
+      const f = runtime.facade;
+      const [profile] = (await f.getSettings()).aiProfiles;
+      const wait = async () => {
+        started.resolve();
+        await resume.promise;
+      };
+      const spy = vi.spyOn(runtime.secretStore, 'get');
+      try {
+        if (pause === 'credential')
+          spy.mockImplementationOnce(async () => {
+            await wait();
+            return other.apiKey;
+          });
+        const pending = f.generateAnswerProposal({
+          problemId: 'problem',
+          sessionId: 'chat',
+          ...(pause === 'capture'
+            ? {
+                prepareImages: async () => {
+                  await wait();
+                  return [originalImage];
+                },
+              }
+            : { imageUrls: [originalImage] }),
+        });
+        if (pause !== 'settings') await started.promise;
+        await runtime.dataStore.updateSettings({
+          aiProfiles: [{ ...profile!, baseUrl: other.baseUrl }],
+        });
+        resume.resolve();
+        expect((await pending).status).toBe('failed');
+        expect(requests).toEqual([]);
+        if (pause !== 'credential') {
+          expect((await generate({ imageUrls: [updatedImage] })).status).toBe(
+            'ready',
+          );
+          expect(JSON.stringify(requests)).not.toContain(originalImage);
+        }
+      } finally {
+        resume.resolve();
+        spy.mockRestore();
+        await runtime.stop();
+      }
+    },
+  );
+
+  it('preserves capture errors and prevents a slow capture replacing a newer retry', async () => {
+    const { runtime, requests, generate } = await setup(async ({ model }) =>
+      model === 'ocr' ? 'OCR' : answer,
+    );
+    const started = deferred<void>();
+    const release = deferred<string[]>();
+    const input = { problemId: 'problem', sessionId: 'chat' };
+    try {
+      const error = new Error('capture failed');
+      await expect(
+        runtime.facade.generateAnswerProposal({
+          ...input,
+          prepareImages: async () => {
+            throw error;
+          },
+        }),
+      ).rejects.toBe(error);
+      const pending = runtime.facade.generateAnswerProposal({
+        ...input,
+        prepareImages: () => {
+          started.resolve();
+          return release.promise;
+        },
+      });
+      await started.promise;
+      expect(
+        (await generate({ retry: true, imageUrls: [updatedImage] })).status,
+      ).toBe('ready');
+      release.resolve([originalImage]);
+      expect((await pending).status).toBe('failed');
+      expect(JSON.stringify(requests)).not.toContain(originalImage);
+    } finally {
+      release.resolve([]);
+      await runtime.stop();
+    }
+  });
+
+  it.each([false, true])(
+    'rejects follow-ups and retries before sending history (reused profile ID: %s)',
+    async (reuseId) => {
+      const { runtime, requests, generate } = await setup(
+        async ({ model, messages }) => {
+          if (model !== 'ocr') return answer;
+          return JSON.stringify(messages).includes(originalImage)
+            ? 'PRIVATE OCR'
+            : 'NEW OCR';
+        },
+      );
+      const f = runtime.facade;
+      try {
+        const first = await generate({
+          customPrompt: 'PRIVATE PROMPT',
+          imageUrls: [originalImage],
+        });
+        expect(first.status).toBe('ready');
+        if (reuseId) await f.deleteAiProfile(first.profileId);
+        const profiles = await f.connectAiProfile(other);
+        const replacement = profiles.find((p) => p.baseUrl === other.baseUrl)!;
+        expect(replacement.id === first.profileId).toBe(reuseId);
+        await f.updateAiProfileSelection({
+          id: replacement.id,
+          model: 'text',
+          visionModel: 'vision',
+          ocrModel: 'ocr',
+          translationModel: 'text',
+          temperature: null,
+        });
+        const before = requests.length;
+        for (const retry of [false, true]) {
+          const rejected = await generate({
+            customPrompt: 'blocked follow-up',
+            imageUrls: [updatedImage],
+            retry,
+          });
+          expect(rejected.status).toBe('failed');
+          expect(rejected.failureReason).toContain('请新建对话');
+          expect(requests).toHaveLength(before);
+        }
+        const fresh = await f.generateAnswerProposal({
+          problemId: 'problem',
+          imageUrls: [updatedImage],
+          customPrompt: 'new prompt',
+        });
+        expect(fresh.status).toBe('ready');
+        expect(fresh.profileId).toBe(replacement.id);
+        const sent = JSON.stringify(requests.slice(before));
+        expect(sent).toContain('new prompt');
+        expect(sent).not.toContain(originalImage);
+        expect(sent).not.toMatch(
+          /PRIVATE|blocked follow-up|answer explanation/,
+        );
+        if (!reuseId) {
+          await f.selectAiProfile(first.profileId);
+          expect((await generate({ customPrompt: 'resume' })).status).toBe(
+            'ready',
+          );
+          const resumed = JSON.stringify(requests.at(-1)?.messages);
+          expect(resumed).toContain('PRIVATE PROMPT');
+          expect(resumed).toContain('answer explanation');
+          expect(resumed).not.toContain('blocked follow-up');
+        }
+      } finally {
+        await runtime.stop();
+      }
+    },
+  );
+
+  it.each(['ocr', 'vision'])(
+    'discards a late %s result after switching services',
+    async (pause) => {
+      const started = deferred<void>();
+      const release = deferred<void>();
+      const { runtime, requests, generate } = await setup(async ({ model }) => {
+        if (model === pause) {
+          started.resolve();
+          await release.promise;
+        }
+        return model === 'ocr' ? 'LATE TRANSCRIPT' : answer;
+      });
+      try {
+        const pending = generate({ imageUrls: [originalImage] });
+        await started.promise;
+        await runtime.facade.connectAiProfile(other);
+        release.resolve();
+        expect(await pending).toMatchObject({
+          status: 'failed',
+          rawText: '',
+          answer: null,
+        });
+        expect(requests.map((r) => r.model)).toEqual(
+          pause === 'ocr' ? ['ocr'] : ['ocr', 'vision'],
+        );
+        if (pause === 'ocr') {
+          const [first] = await runtime.facade.listAiProfiles();
+          await runtime.facade.selectAiProfile(first!.id);
+          expect((await generate({ customPrompt: 'resume' })).status).toBe(
+            'ready',
+          );
+          expect(JSON.stringify(requests.at(-1)?.messages)).not.toContain(
+            'LATE TRANSCRIPT',
+          );
+        }
+      } finally {
+        release.resolve();
+        await runtime.stop();
+      }
+    },
+  );
+
+  it('keeps an active reply when a competing request cannot start a turn', async () => {
+    const started = deferred<void>();
+    const release = deferred<void>();
+    const { runtime, requests } = await setup(async () => {
+      started.resolve();
+      await release.promise;
+      return 'First reply';
+    });
+    const input = {
+      sessionId: 'shared',
+      contextId: 'first',
+      customPrompt: 'First',
+    };
+    try {
+      const ask = (
+        overrides: Partial<
+          Parameters<typeof runtime.facade.generateAnswerProposal>[0]
+        >,
+      ) => runtime.facade.generateAnswerProposal({ ...input, ...overrides });
+      const first = ask({});
+      await started.promise;
+      expect((await ask({ contextId: 'second' })).status).toBe('failed');
+      await expect(
+        ask({
+          prepareImages: async () => {
+            throw new Error('capture failed');
+          },
+        }),
+      ).rejects.toThrow('capture failed');
+      release.resolve();
+      expect((await first).status).toBe('ready');
+      expect(requests).toHaveLength(1);
+    } finally {
+      release.resolve();
+      await runtime.stop();
+    }
+  });
+
+  it('keeps a newer retry when an earlier profile lookup finishes last', async () => {
+    const { runtime, requests, generate } = await setup(async ({ model }) =>
+      model === 'ocr' ? 'OCR' : answer,
+    );
+    const release = deferred<void>();
+    const settings = await runtime.dataStore.getSettings();
+    const spy = vi
+      .spyOn(runtime.dataStore, 'getSettings')
+      .mockImplementationOnce(async () => {
+        await release.promise;
+        return settings;
+      });
+    try {
+      const stale = generate({ imageUrls: [originalImage] });
+      const retry = await generate({ retry: true, imageUrls: [updatedImage] });
+      expect(retry.status).toBe('ready');
+      release.resolve();
+      expect((await stale).status).toBe('failed');
+      expect(JSON.stringify(requests)).not.toContain(originalImage);
+      expect((await generate({ customPrompt: 'follow up' })).status).toBe(
+        'ready',
+      );
+      expect(JSON.stringify(requests.at(-1)?.messages)).toContain(updatedImage);
+    } finally {
+      release.resolve();
+      spy.mockRestore();
+      await runtime.stop();
+    }
+  });
+});
+
 describe('OCR session lifecycle', () => {
   it('removes stale OCR when retry recognition fails and falls back to the new image', async () => {
     let ocrCalls = 0;

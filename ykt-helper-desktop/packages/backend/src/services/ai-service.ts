@@ -11,7 +11,7 @@ import {
   type AnswerProposalOutcome,
   type AnswerValue,
   type ConnectAiProfileInput,
-  type GenerateAnswerProposalInput,
+  type AnswerProposalRequest,
   type GeneratedTextResult,
   type JsonValue,
   type ProblemContext,
@@ -61,6 +61,7 @@ function recipeFor(profile: AiProfileConfig): OcrRecipe {
 
 export class AiService {
   readonly #sessions = new LlmSessionManager();
+  readonly #requests = new Map<string, symbol>();
 
   constructor(
     private readonly storage: AppDataStore,
@@ -215,7 +216,7 @@ export class AiService {
   }
 
   async generateProposal(
-    input: GenerateAnswerProposalInput,
+    input: AnswerProposalRequest,
   ): Promise<AnswerProposal> {
     const sessionId = input.sessionId?.trim() || randomUUID();
     const problem = input.problemId
@@ -231,29 +232,54 @@ export class AiService {
     )
       throw new Error('题目所属课堂不一致，请刷新课堂后重试。');
     const customQuestion = !input.problemId;
-    const images = (input.imageUrls ?? []).filter(Boolean).slice(0, 6);
-    const imageSource =
-      input.imageSource === 'browser-page' ? 'browser-page' : 'slide-image';
     const contextSources = [
       `${customQuestion ? 'context' : 'problem'}:${problem.id}`,
-      ...images.map((_url, index) => `${imageSource}:${index + 1}`),
     ];
+    let preparingImages = false;
     let profile: AiProfileConfig | undefined;
     let model = '';
     let turn: LlmTurn | undefined;
     const warnings: string[] = [];
+    // A slower profile lookup must not supersede a newer retry.
+    const request = Symbol();
+    this.#requests.set(sessionId, request);
+    const assertLatest = () => {
+      if (this.#requests.get(sessionId) !== request)
+        throw new Error('此请求已取消或被较新的请求替代。');
+    };
     try {
-      // Reserve the turn before any async preparation, including OCR.
+      profile = await this.activeProfile();
+      assertLatest();
+      const profileKey = sessionProfileKey(profile);
+      const assertActiveProfile = async () => {
+        await this.assertSessionProfile(profileKey);
+        // A rejected follow-up has not replaced the active turn.
+        if (turn) this.#sessions.assertCurrent(turn);
+        else assertLatest();
+      };
+      let urls = input.imageUrls;
+      if (input.prepareImages) {
+        preparingImages = true;
+        urls = await input.prepareImages();
+        preparingImages = false;
+      }
+      await assertActiveProfile();
+      const images = (urls ?? []).filter(Boolean).slice(0, 6);
+      const imageSource =
+        input.imageSource === 'browser-page' ? 'browser-page' : 'slide-image';
+      contextSources.push(
+        ...images.map((_url, index) => `${imageSource}:${index + 1}`),
+      );
       turn = this.#sessions.begin({
         sessionId,
         problemId: problem.id,
+        profileKey,
         initialMessages: customQuestion
           ? slideQuestionMessages(images, input.customPrompt ?? '')
           : answerMessages(problem, images, input.customPrompt ?? '', []),
         userMessage: input.customPrompt ?? '',
         retry: input.retry === true,
       });
-      profile = await this.activeProfile();
       this.#sessions.assertCurrent(turn);
       const allowOcr =
         !input.automatic || (await this.storage.getSettings()).autoQuestionOcr;
@@ -298,6 +324,7 @@ export class AiService {
         (vision || images.length)
       ) {
         const image = await this.problemImage?.(problem);
+        await assertActiveProfile();
         this.#sessions.assertCurrent(turn);
         if (image) {
           images.splice(
@@ -318,6 +345,7 @@ export class AiService {
       }
       if (allowOcr && !customQuestion && refreshContext && !recognized.length) {
         for (const [index, imageUrl] of images.entries()) {
+          await assertActiveProfile();
           try {
             const result = await this.recognizeSlideWithProfile(
               { imageUrl },
@@ -364,6 +392,7 @@ export class AiService {
         (refreshContext && (images.length > 0 || textWithOcr)) ||
         recognized.length > 0
       ) {
+        await assertActiveProfile();
         turn = this.#sessions.replaceInitialMessages(
           turn,
           customQuestion
@@ -384,6 +413,7 @@ export class AiService {
         : profile.model;
       const apiKey = await this.requireCredential(profile);
       this.#sessions.assertCurrent(turn);
+      await assertActiveProfile();
       const rawText = await this.provider(profile.providerId).complete({
         baseUrl: profile.baseUrl,
         apiKey,
@@ -394,6 +424,7 @@ export class AiService {
           ? {}
           : { temperature: profile.temperature }),
       });
+      await assertActiveProfile();
       if (!this.#sessions.complete(turn, rawText)) {
         throw new Error('此请求已取消或被较新的请求替代。');
       }
@@ -450,6 +481,8 @@ export class AiService {
         createdAt: new Date().toISOString(),
       });
     } catch (error) {
+      // Preserve desktop capture and file errors without recording them as AI responses.
+      if (preparingImages) throw error;
       if (turn) this.#sessions.fail(turn);
       return this.saveProposal({
         id: randomUUID(),
@@ -469,6 +502,9 @@ export class AiService {
         contextSources,
         createdAt: new Date().toISOString(),
       });
+    } finally {
+      if (this.#requests.get(sessionId) === request)
+        this.#requests.delete(sessionId);
     }
   }
 
@@ -533,7 +569,7 @@ export class AiService {
     signal?.throwIfAborted();
     const text = await this.provider(profile.providerId).complete({
       baseUrl: profile.baseUrl,
-      apiKey,
+      apiKey: await this.checkedOcrCredential(profile, apiKey, signal),
       model,
       ...(signal ? { signal } : {}),
       messages: [
@@ -600,14 +636,29 @@ export class AiService {
     return { text: text.trim(), profileId: profile.id, model };
   }
 
+  private async checkedOcrCredential(
+    profile: AiProfileConfig,
+    apiKey: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    await this.assertSessionProfile(sessionProfileKey(profile));
+    signal?.throwIfAborted();
+    return apiKey;
+  }
+
+  private async assertSessionProfile(key: string): Promise<void> {
+    if (sessionProfileKey(await this.activeProfile()) !== key)
+      throw new Error('AI 服务已切换，已取消本次分析。');
+  }
+
   private async activeProfile(): Promise<AiProfileConfig> {
-    const settings = await this.storage.getSettings();
-    const profiles = await this.profiles();
+    // Read the active ID and endpoint from a single snapshot, even when an ID is reused.
+    const { aiProfiles, activeAiProfileId } = await this.storage.getSettings();
     const profile =
-      profiles.find((item) => item.id === settings.activeAiProfileId) ??
-      profiles[0];
-    if (!profile) throw new Error('请先在“模型”页连接 AI 服务。');
-    return profile;
+      aiProfiles.find((item) => item.id === activeAiProfileId) ?? aiProfiles[0];
+    if (!profile || isObsoleteKimiProfile(profile))
+      throw new Error('请先在“模型”页连接 AI 服务。');
+    return validateStoredProfile(profile);
   }
 
   private async profiles(): Promise<readonly AiProfileConfig[]> {
@@ -697,6 +748,11 @@ export class AiService {
     });
     return proposal;
   }
+}
+
+// A deleted profile's ID can be reused by a different service.
+function sessionProfileKey(profile: AiProfileConfig): string {
+  return JSON.stringify([profile.id, profile.providerId, profile.baseUrl]);
 }
 
 function validateStoredProfile(value: AiProfileConfig): AiProfileConfig {

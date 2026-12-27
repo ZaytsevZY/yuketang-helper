@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 interface SessionState {
   readonly problemId: string;
+  readonly profileKey: string;
   readonly messages: unknown[];
   readonly initialUserMessage: string;
   initialMessageCount: number;
@@ -12,6 +13,7 @@ interface SessionState {
 export interface BeginLlmTurnInput {
   readonly sessionId?: string;
   readonly problemId: string;
+  readonly profileKey: string;
   readonly initialMessages: readonly unknown[];
   readonly userMessage: string;
   readonly retry: boolean;
@@ -38,6 +40,7 @@ export class LlmSessionManager {
     if (!session) {
       session = {
         problemId: input.problemId,
+        profileKey: input.profileKey,
         messages: [...input.initialMessages],
         initialUserMessage: input.userMessage,
         initialMessageCount: input.initialMessages.length,
@@ -48,6 +51,9 @@ export class LlmSessionManager {
     } else {
       if (session.problemId !== input.problemId) {
         throw new Error('AI 会话与当前题目不匹配。');
+      }
+      if (session.profileKey !== input.profileKey) {
+        throw new Error('AI 服务已切换，请新建对话，历史消息未发送。');
       }
       if (input.retry) {
         if (messageRole(session.messages.at(-1)) === 'assistant') {

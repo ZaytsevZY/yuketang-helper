@@ -20,6 +20,7 @@ import {
   type ClassroomSimulationState,
   type ConnectAiProfileInput,
   type DesktopApi,
+  type EditProblemOcrInput,
   type FixtureExportResult,
   type GenerateAnswerProposalInput,
   type GeneratedTextResult,
@@ -95,6 +96,11 @@ const api: DesktopApi = Object.freeze({
       IpcChannel.GenerateAnswerProposal,
       input,
     ) as Promise<AnswerProposal>,
+  editProblemOcr: (input: EditProblemOcrInput) =>
+    ipcRenderer.invoke(
+      IpcChannel.EditProblemOcr,
+      input,
+    ) as Promise<ProblemContext>,
   recognizeSlide: (input: RecognizeSlideInput) =>
     ipcRenderer.invoke(
       IpcChannel.RecognizeSlide,

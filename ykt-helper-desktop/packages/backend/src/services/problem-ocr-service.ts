@@ -2,12 +2,14 @@ import { createHash } from 'node:crypto';
 import { ProblemType } from '@ykt/contracts';
 import { parseOcrQuestion } from './ocr-question.js';
 import type {
+  EditProblemOcrInput,
   GeneratedTextResult,
   Presentation,
   ProblemContext,
   ProblemOcr,
 } from '@ykt/contracts';
 import type { AppDataStore } from '@ykt/storage';
+import { OcrReviews } from './ocr-review.js';
 
 export interface OcrRecipe {
   profileId: string;
@@ -34,6 +36,8 @@ interface Dependencies {
   autoEnabled?(): Promise<boolean>;
   recipe(): Promise<OcrRecipe | 'unsupported' | null>;
   image(problem: ProblemContext): string | null;
+  ownerScope?(lessonId: string): string | undefined;
+  refreshOwner?(lessonId: string): Promise<void> | undefined;
   recognize(
     image: string,
     signal: AbortSignal,
@@ -49,6 +53,7 @@ export function usableOcr(text: string) {
 }
 
 export class ProblemOcrService {
+  readonly reviews = new OcrReviews();
   readonly #tasks = new Map<string, Task>();
   readonly #bindings = new Map<string, Binding>();
   readonly #queue: Task[] = [];
@@ -78,6 +83,20 @@ export class ProblemOcrService {
         );
       }
     }
+  }
+
+  refreshOwner(problem: ProblemContext) {
+    return this.deps.refreshOwner?.(problem.lessonId);
+  }
+
+  review(problem: ProblemContext, edit?: EditProblemOcrInput): ProblemContext {
+    const ocr = this.peek(problem);
+    return this.reviews.view(
+      ocr ? { ...problem, ocr } : problem,
+      stableImage(this.deps.image(problem) ?? ''),
+      this.deps.ownerScope?.(problem.lessonId),
+      edit,
+    );
   }
 
   peek(problem: ProblemContext): ProblemOcr | undefined {

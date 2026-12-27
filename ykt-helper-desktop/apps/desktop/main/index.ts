@@ -30,6 +30,7 @@ import {
   type AnswerInput,
   type ConnectAiProfileInput,
   type ClassroomSimulationAction,
+  type EditProblemOcrInput,
   type GenerateAnswerProposalInput,
   type RecognizeSlideInput,
   type TranslateTextInput,
@@ -237,8 +238,16 @@ function registerIpc(): void {
           ? {}
           : { sessionId: input.sessionId }),
         ...(input.automatic ? { automatic: true } : {}),
+        ...(input.ocrRevision ? { ocrRevision: input.ocrRevision } : {}),
         ...(input.retry === undefined ? {} : { retry: input.retry }),
       });
+    },
+  );
+  ipcMain.handle(
+    IpcChannel.EditProblemOcr,
+    (event, input: EditProblemOcrInput) => {
+      assertTrustedIpc(event.sender, event.senderFrame?.url ?? '');
+      return getRuntime().facade.editProblemOcr(input);
     },
   );
   ipcMain.handle(IpcChannel.RecognizeSlide, async (event, input: unknown) => {
@@ -880,6 +889,8 @@ function assertGenerateProposalInput(
       typeof value.customPrompt !== 'string') ||
     (value.sessionId !== undefined && typeof value.sessionId !== 'string') ||
     (value.automatic !== undefined && typeof value.automatic !== 'boolean') ||
+    (value.ocrRevision !== undefined &&
+      typeof value.ocrRevision !== 'string') ||
     (value.retry !== undefined && typeof value.retry !== 'boolean') ||
     (value.imageUrls !== undefined &&
       (!Array.isArray(value.imageUrls) ||

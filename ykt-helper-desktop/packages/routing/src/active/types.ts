@@ -8,6 +8,8 @@ export interface BrowserCredentials {
 
 export interface SessionCredentialSource {
   load(environment: BrowserEnvironment): Promise<BrowserCredentials>;
+  /** Optional cookie-only fast path for checking the visible account locally. */
+  loadIdentity?(environment: BrowserEnvironment): Promise<BrowserCredentials>;
   saveBearerToken?(
     environment: BrowserEnvironment,
     value: string | null,

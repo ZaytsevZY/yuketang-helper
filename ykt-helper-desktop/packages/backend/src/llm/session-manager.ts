@@ -5,6 +5,7 @@ interface SessionState {
   readonly messages: unknown[];
   readonly initialUserMessage: string;
   initialMessageCount: number;
+  readonly ocrRevision?: string;
   requestVersion: number;
   activeRequest: AbortController | undefined;
 }
@@ -15,6 +16,7 @@ export interface BeginLlmTurnInput {
   readonly initialMessages: readonly unknown[];
   readonly userMessage: string;
   readonly retry: boolean;
+  readonly ocrRevision?: string;
 }
 
 export interface LlmTurn {
@@ -34,6 +36,8 @@ export class LlmSessionManager {
     if (sessionId.length > 128) throw new Error('AI 会话 ID 过长。');
 
     let session = this.#sessions.get(sessionId);
+    if (session && session.ocrRevision !== input.ocrRevision)
+      throw new Error('AI 会话与当前题面不匹配，请新建对话。');
     const isNewSession = !session;
     if (!session) {
       session = {
@@ -41,6 +45,7 @@ export class LlmSessionManager {
         messages: [...input.initialMessages],
         initialUserMessage: input.userMessage,
         initialMessageCount: input.initialMessages.length,
+        ...(input.ocrRevision ? { ocrRevision: input.ocrRevision } : {}),
         requestVersion: 0,
         activeRequest: undefined,
       };

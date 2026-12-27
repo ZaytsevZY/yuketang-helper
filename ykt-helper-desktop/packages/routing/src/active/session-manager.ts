@@ -1,4 +1,5 @@
 import type { BrowserEnvironment } from '@ykt/contracts';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 
 import { hostAdapterFor } from './host-adapter.js';
@@ -14,6 +15,12 @@ interface LessonTokenState extends CheckinResult {
 }
 
 export class SessionManager {
+  readonly #headerCheck = new AsyncLocalStorage<() => void>();
+  readonly #identities = new Map<
+    BrowserEnvironment,
+    { key: string; version: number; userId: string | null }
+  >();
+  #version = 0;
   readonly #credentials = new Map<BrowserEnvironment, BrowserCredentials>();
   readonly #loadedBearerTokens = new Map<BrowserEnvironment, string | null>();
   readonly #lessonTokens = new Map<string, LessonTokenState>();
@@ -23,9 +30,49 @@ export class SessionManager {
     private readonly now: () => number = Date.now,
   ) {}
 
+  // A credential load can reveal an account change. Keep the check local
+  // to this operation, including any retries, without affecting other requests.
+  withHeaderCheck<T>(check: () => void, run: () => Promise<T>): Promise<T> {
+    return this.#headerCheck.run(check, run);
+  }
+
   /** Local credential lookup only; keep secrets out of cache keys and Renderer. */
   async cacheScope(environment: BrowserEnvironment): Promise<string> {
     const credentials = await this.source.load(environment);
+    const scope = this.#cacheKey(credentials);
+    this.#observeIdentity(environment, credentials, scope);
+    return scope;
+  }
+
+  // A new session without a user_id must not inherit the previous identity.
+  // Only expose a local version, never cookies or their digests.
+  async refreshIdentity(environment: BrowserEnvironment): Promise<void> {
+    const credentials = await (this.source.loadIdentity?.(environment) ??
+      this.source.load(environment));
+    this.#observeIdentity(environment, credentials);
+  }
+
+  identityVersion(environment: BrowserEnvironment): number {
+    return this.#identities.get(environment)?.version ?? 0;
+  }
+
+  #observeIdentity(
+    environment: BrowserEnvironment,
+    credentials: BrowserCredentials,
+    scope?: string,
+  ) {
+    const key = credentials.userId
+      ? 'user:' + credentials.userId
+      : 'session:' + (scope ?? this.#cacheKey(credentials));
+    if (this.#identities.get(environment)?.key !== key)
+      this.#identities.set(environment, {
+        key,
+        version: ++this.#version,
+        userId: credentials.userId,
+      });
+  }
+
+  #cacheKey(credentials: BrowserCredentials): string {
     const cookies = credentials.cookieHeader
       .split(';')
       .map((value) => value.trim())
@@ -50,6 +97,7 @@ export class SessionManager {
     lessonId?: string,
   ): Promise<Readonly<Record<string, string>>> {
     const loaded = await this.source.load(environment);
+    this.#observeIdentity(environment, loaded);
     const current = this.#credentials.get(environment);
     const sourceWasLoaded = this.#loadedBearerTokens.has(environment);
     const sourceTokenChanged =
@@ -66,9 +114,10 @@ export class SessionManager {
         : current
           ? current.bearerToken
           : loaded.bearerToken,
-      userId: loaded.userId ?? current?.userId ?? null,
+      userId: loaded.userId,
     };
     this.#credentials.set(environment, credentials);
+    this.#headerCheck.getStore()?.();
 
     const headers: Record<string, string> = {
       'content-type': 'application/json',
@@ -140,7 +189,7 @@ export class SessionManager {
   }
 
   userId(environment: BrowserEnvironment): string | null {
-    return this.#credentials.get(environment)?.userId ?? null;
+    return this.#identities.get(environment)?.userId ?? null;
   }
 
   clearLesson(lessonId: string): void {
@@ -148,6 +197,7 @@ export class SessionManager {
   }
 
   clear(): void {
+    this.#identities.clear();
     this.#credentials.clear();
     this.#loadedBearerTokens.clear();
     this.#lessonTokens.clear();

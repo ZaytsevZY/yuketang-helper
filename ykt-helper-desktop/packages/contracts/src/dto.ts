@@ -59,6 +59,7 @@ export interface Presentation {
 }
 
 export interface ProblemContext extends Problem {
+  ocrRevision?: string;
   ocr?: ProblemOcr;
   status: 'locked' | 'available' | 'answered' | 'expired';
   unlockedAt: number | null;
@@ -66,12 +67,24 @@ export interface ProblemContext extends Problem {
 }
 
 export interface ProblemOcr {
+  corrected?: boolean;
+  originalText?: string;
   status: 'queued' | 'running' | 'ready' | 'failed' | 'unavailable';
   text: string;
   message: string;
   prompt?: string;
   options?: readonly { key: string; text: string }[];
   optionMappingIssue?: string;
+}
+
+export interface EditProblemOcrInput {
+  lessonId: string;
+  problemId: string;
+  revision: string;
+  correction: {
+    prompt: string;
+    options: readonly { key: string; text: string }[];
+  } | null;
 }
 
 export interface AnswerInput {

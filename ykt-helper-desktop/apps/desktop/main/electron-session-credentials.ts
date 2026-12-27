@@ -14,6 +14,19 @@ export class ElectronSessionCredentialSource implements SessionCredentialSource 
   ) {}
 
   async load(environment: BrowserEnvironment): Promise<BrowserCredentials> {
+    return this.readCredentials(environment, false);
+  }
+
+  async loadIdentity(
+    environment: BrowserEnvironment,
+  ): Promise<BrowserCredentials> {
+    return this.readCredentials(environment, true);
+  }
+
+  private async readCredentials(
+    environment: BrowserEnvironment,
+    identityOnly: boolean,
+  ) {
     const adapter = hostAdapterFor(environment);
     const contents = this.getContents();
     const cookies = await contents.session.cookies.get({
@@ -25,11 +38,10 @@ export class ElectronSessionCredentialSource implements SessionCredentialSource 
     const userId = cookies.find((cookie) => cookie.name === 'user_id')?.value;
     return {
       cookieHeader,
-      bearerToken: await this.readBearerToken(
-        contents,
-        environment,
-        adapter.origin,
-      ),
+      bearerToken:
+        identityOnly && (userId || cookies.some((c) => c.name === 'sessionid'))
+          ? null
+          : await this.readBearerToken(contents, environment, adapter.origin),
       userId: userId ?? null,
     };
   }

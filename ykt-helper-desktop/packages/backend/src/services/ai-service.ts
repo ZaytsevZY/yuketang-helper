@@ -210,6 +210,49 @@ export class AiService {
     let profile: AiProfileConfig | undefined;
     let model = '';
     let turn: LlmTurn | undefined;
+    let checkingOwner = false;
+    const review = !customQuestion
+      ? this.problemOcr?.review(problem)
+      : undefined;
+    const ocrRevision = review?.ocrRevision;
+    const corrected = review?.ocr?.corrected ? review.ocr : undefined;
+    if (input.ocrRevision !== undefined && input.ocrRevision !== ocrRevision)
+      throw new Error('题面已变化，请刷新后重新分析。');
+    const assertCurrentReview = () => {
+      if (!ocrRevision) return;
+      const current = this.problems
+        .listProblems(problem.lessonId)
+        .find((p) => p.id === problem.id);
+      if (
+        !current ||
+        this.problemOcr?.review(current).ocrRevision !== ocrRevision
+      )
+        throw new Error('题面已变化，请重新分析。');
+    };
+    // Resolve at dispatch after any asynchronous credential or profile check.
+    const reviewedMessages = async (current: LlmTurn) => {
+      if (corrected) {
+        await this.problemOcr?.refreshOwner(problem);
+        // The active service can change while the classroom account is being checked.
+        const { aiProfiles, activeAiProfileId } =
+          await this.storage.getSettings();
+        const selected =
+          aiProfiles.find((item) => item.id === activeAiProfileId) ??
+          aiProfiles[0];
+        const currentProfile = selected && validateStoredProfile(selected);
+        if (
+          !profile ||
+          !currentProfile ||
+          profile.id !== currentProfile.id ||
+          profile.providerId !== currentProfile.providerId ||
+          profile.baseUrl !== currentProfile.baseUrl
+        )
+          throw new Error('AI 服务已切换，已取消本次分析。');
+      }
+      this.#sessions.assertCurrent(current);
+      assertCurrentReview();
+      return current.messages;
+    };
     const warnings: string[] = [];
     try {
       // Reserve the turn before any async preparation, including OCR.
@@ -221,15 +264,25 @@ export class AiService {
           : answerMessages(problem, images, input.customPrompt ?? '', []),
         userMessage: input.customPrompt ?? '',
         retry: input.retry === true,
+        ...(ocrRevision ? { ocrRevision } : {}),
       });
       profile = await this.activeProfile();
       this.#sessions.assertCurrent(turn);
       const allowOcr =
         !input.automatic || (await this.storage.getSettings()).autoQuestionOcr;
       this.#sessions.assertCurrent(turn);
+      // Reserve the turn and select its service before waiting on the owner.
+      if (!customQuestion && this.problemOcr?.reviews.wasEdited(problem)) {
+        checkingOwner = true;
+        await this.problemOcr.refreshOwner(problem);
+        assertCurrentReview();
+        checkingOwner = false;
+        this.#sessions.assertCurrent(turn);
+      }
       const recognized: string[] = [];
       const vision = supportsAutomaticImages(profile);
       const textWithOcr =
+        !corrected &&
         !customQuestion &&
         !vision &&
         !!profile.ocrModel &&
@@ -246,6 +299,16 @@ export class AiService {
           (message) => asRecord(message)?.role === 'assistant',
         );
 
+      // A human review replaces the entire transcript, including image placeholders.
+      if (corrected) {
+        images.length = 0;
+        contextSources.splice(
+          1,
+          contextSources.length,
+          `problem-correction:${problem.id}`,
+        );
+        recognized.push(`人工修订题面：\n${corrected.text}`);
+      }
       // The OCR service prepares the slide itself. Explicit images are handled
       // below and must never be attached to a text-only reasoning request.
       if (allowOcr && textWithOcr && !images.length && !reuseTranscript) {
@@ -267,6 +330,7 @@ export class AiService {
         !customQuestion &&
         turn.isNewSession &&
         !textWithOcr &&
+        !corrected &&
         (vision || images.length)
       ) {
         const image = await this.problemImage?.(problem);
@@ -293,6 +357,8 @@ export class AiService {
               { imageUrl },
               profile,
               turn.signal,
+              undefined,
+              assertCurrentReview,
             );
             this.#sessions.assertCurrent(turn);
             if (!usableOcr(result.text))
@@ -358,7 +424,7 @@ export class AiService {
         baseUrl: profile.baseUrl,
         apiKey,
         model,
-        messages: turn.messages,
+        messages: await reviewedMessages(turn),
         signal: turn.signal,
         ...(profile.temperature === null
           ? {}
@@ -367,6 +433,8 @@ export class AiService {
       if (!this.#sessions.complete(turn, rawText)) {
         throw new Error('此请求已取消或被较新的请求替代。');
       }
+      if (corrected) await this.problemOcr?.refreshOwner(problem);
+      assertCurrentReview();
       if (customQuestion) {
         const answer = rawText.trim();
         return this.saveProposal({
@@ -395,6 +463,15 @@ export class AiService {
           })
         : undefined;
       const validationIssues = validation?.issues ?? [];
+      if (
+        corrected?.options?.length &&
+        Array.isArray(parsed.answer) &&
+        parsed.answer.some(
+          (letter) =>
+            !corrected.options!.some((option) => option.key === letter),
+        )
+      )
+        throw new Error('模型建议超出修订选项范围，请核对原图。');
       const failureReason =
         parsed.failureReason ||
         (!parsed.answer
@@ -408,6 +485,7 @@ export class AiService {
         problemId: problem.id,
         status: failureReason ? 'failed' : 'ready',
         answer: validation?.normalizedAnswer ?? parsed.answer,
+        ...(ocrRevision ? { ocrRevision } : {}),
         explanation: parsed.explanation,
         confidence: parsed.confidence,
         failureReason,
@@ -421,6 +499,7 @@ export class AiService {
       });
     } catch (error) {
       if (turn) this.#sessions.fail(turn);
+      if (checkingOwner && input.ocrRevision !== undefined) throw error;
       return this.saveProposal({
         id: randomUUID(),
         sessionId,
@@ -490,6 +569,7 @@ export class AiService {
     profile: AiProfileConfig,
     signal?: AbortSignal,
     expected?: OcrRecipe,
+    assertCurrent?: () => void,
   ): Promise<GeneratedTextResult> {
     const apiKey = await this.requireCredential(profile.id);
     signal?.throwIfAborted();
@@ -515,7 +595,7 @@ export class AiService {
           content: [
             {
               type: 'image_url',
-              image_url: { url: safeImageUrl(input.imageUrl) },
+              image_url: { url: reviewedImageUrl() },
             },
             { type: 'text', text: '请直接输出图片中的全部文字。' },
           ],
@@ -526,6 +606,11 @@ export class AiService {
         : { temperature: profile.temperature }),
     });
     return { text: text.trim(), profileId: profile.id, model };
+
+    function reviewedImageUrl() {
+      assertCurrent?.();
+      return safeImageUrl(input.imageUrl);
+    }
   }
 
   async ocrRecipe(): Promise<OcrRecipe | 'unsupported' | null> {

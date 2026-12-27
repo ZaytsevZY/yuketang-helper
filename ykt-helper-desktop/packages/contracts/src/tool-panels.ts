@@ -40,6 +40,7 @@ export type PanelNavigation = { environment: BrowserEnvironment } & (
       problemId: string;
       draft: string;
       proposalId: string;
+      ocrRevision?: string;
     }
   | { kind: 'slide'; lessonId: string; presentationId: string; slideId: string }
   | {
@@ -81,6 +82,8 @@ function validNavigation(id: ToolPanelId, value: unknown): boolean {
         typeof route.problemId === 'string' &&
         !!route.problemId &&
         typeof route.draft === 'string' &&
+        (route.ocrRevision === undefined ||
+          typeof route.ocrRevision === 'string') &&
         typeof route.proposalId === 'string'
       );
     case 'slide':

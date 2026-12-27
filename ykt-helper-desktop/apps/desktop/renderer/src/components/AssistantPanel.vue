@@ -20,6 +20,7 @@ import {
   type BrowserEnvironment,
   type ClassroomNotice,
   type ClassroomNoticeKind,
+  type EditProblemOcrInput,
   type Lesson,
   type LessonCollectionStatus,
   type NetworkEntry,
@@ -38,6 +39,7 @@ import CourseProgressPanel from './CourseProgressPanel.vue';
 import type { AssignmentAiDraft } from '../assignment-ai';
 import ClassroomSimulator from './ClassroomSimulator.vue';
 import ProblemPicker from './ProblemPicker.vue';
+import OcrEditor from './OcrEditor.vue';
 import { enterActiveLessons } from '../auto-join';
 import { chooseClassroom } from '../classroom-selection';
 import { renderSimpleMarkdown } from '../simple-markdown';
@@ -363,7 +365,10 @@ const displayedQuestion = computed(() => {
     problem.type === ProblemType.Poll;
   const ocr = problem.ocr?.status === 'ready' ? problem.ocr : undefined;
   const recognized = ocr?.options;
-  const reliable = choice && recognized?.length && !ocr?.optionMappingIssue;
+  const reliable =
+    choice &&
+    recognized?.length &&
+    (ocr?.corrected || !ocr?.optionMappingIssue);
   // Letter buttons are manual input shortcuts, never synthetic server options.
   const options = !choice
     ? []
@@ -389,11 +394,96 @@ const displayedQuestion = computed(() => {
       choice && !reliable
         ? '手工选项（请对照课件选择字母）'
         : ocr
-          ? '自动 OCR'
+          ? ocr.corrected
+            ? '人工修订'
+            : '自动 OCR'
           : '原始题目',
     issue: ocr?.optionMappingIssue || problem.optionMappingIssue || '',
   };
 });
+
+const reviewImage = computed(() => {
+  const p = selectedProblem.value;
+  if (!p || p.lessonId !== selectedLessonId.value) return null;
+  const slide = presentations.value
+    .find(
+      (deck) => deck.id === p.presentationId && deck.lessonId === p.lessonId,
+    )
+    ?.slides.find((item) => item.id === p.slideId);
+  if (slide?.problem && slide.problem.id !== p.id) return null;
+  return slide?.imageUrl ?? null;
+});
+
+function discardOcrAdvice(
+  problem: ProblemContext,
+  key = problemDraftKey(problem),
+) {
+  const session = aiChatSessions.get(key);
+  if (session) session.requestVersion++;
+  aiChatSessions.delete(key);
+  if (answerDrafts.get(key)?.proposalId) answerDrafts.delete(key);
+  if (answerDraftContextKey !== key) return;
+  if (appliedProposalId.value && problem.status !== 'answered')
+    answerDraft.value = '';
+  appliedProposalId.value = '';
+  aiChatDraft.value = '';
+  confirmed.value = false;
+  validation.value = undefined;
+  allowOcrMappingMismatch.value = false;
+}
+
+// Polling is also the fallback when a native panel missed a broadcast.
+const reviewVersions = new Map<string, { revision: string; draftKey: string }>();
+watch(
+  [problems, presentations],
+  ([items]) => {
+    for (const item of items) {
+      if (!item.ocrRevision) continue;
+      const key = JSON.stringify([props.environment, item.lessonId, item.id]);
+      const draftKey = problemDraftKey(item);
+      const previous = reviewVersions.get(key);
+      if (previous && previous.revision !== item.ocrRevision) {
+        discardOcrAdvice(item, previous.draftKey);
+        if (previous.draftKey !== draftKey) discardOcrAdvice(item, draftKey);
+      }
+      reviewVersions.set(key, { revision: item.ocrRevision, draftKey });
+    }
+  },
+  { flush: 'sync' },
+);
+
+async function saveOcr(input: EditProblemOcrInput) {
+  const environment = props.environment;
+  const updated = await window.yuketang.editProblemOcr(input);
+  if (panelDisposed) return;
+  configurationChannel?.postMessage({
+    kind: 'ocr-edited',
+    environment,
+    lessonId: input.lessonId,
+    problemId: input.problemId,
+  });
+  if (
+    environment !== props.environment ||
+    selectedLessonId.value !== input.lessonId
+  )
+    return;
+  const previous = problems.value.find(
+    (item) =>
+      item.id === input.problemId &&
+      item.lessonId === input.lessonId &&
+      item.ocrRevision === input.revision,
+  );
+  if (!previous) return;
+  lessonDataVersion++;
+  discardOcrAdvice(previous);
+  problems.value = problems.value.map((item) =>
+    item === previous ? updated : item,
+  );
+  if (selectedProblemId.value === input.problemId)
+    infoMessage.value = input.correction
+      ? '已保存本次修订，请重新分析。'
+      : '已恢复原题面，请重新分析。';
+}
 
 const selectedPresentation = computed(() =>
   presentations.value.find(
@@ -595,6 +685,20 @@ let lastPanelRefresh = 0;
 let panelRefreshing = false;
 const configurationChannel = typeof window.BroadcastChannel === 'undefined' ? undefined : new BroadcastChannel('ykt-configuration');
 if (configurationChannel) configurationChannel.onmessage = (event) => {
+  if (event.data?.kind === 'ocr-edited') {
+    const { environment, lessonId, problemId } = event.data;
+    if (
+      environment === props.environment &&
+      lessonId === selectedLessonId.value
+    ) {
+      const problem = problems.value.find(
+        (item) => item.lessonId === lessonId && item.id === problemId,
+      );
+      if (problem) discardOcrAdvice(problem);
+      void loadLessonData();
+    }
+    return;
+  }
   if (event.data?.kind === 'connected-lesson') {
     if (props.automationOwner !== false && event.data.environment === props.environment && typeof event.data.id === 'string') {
       selectedLessonId.value = event.data.id;
@@ -667,6 +771,10 @@ watch([workspaceReady, () => props.navigationId], async ([ready, id]) => {
       )
         return;
       if (route.kind === 'answer') {
+        if (route.ocrRevision !== selectedProblem.value.ocrRevision) {
+          infoMessage.value = '题面已修订，请重新分析。';
+          return;
+        }
         if (problem.status === 'answered') {
           infoMessage.value = '题目已作答，未覆盖原答案。';
           return;
@@ -1179,6 +1287,7 @@ function problemDraftKey(
 }
 
 function problemImageUrls(problem: ProblemContext): string[] {
+  if (problem.ocr?.corrected) return [];
   const profile =
     aiProfiles.value.find(
       (item) => item.id === settings.value?.activeAiProfileId,
@@ -1502,6 +1611,29 @@ async function requestAiProposal(
     status: 'pending',
   });
   const pendingMessage = session.messages[session.messages.length - 1]!;
+  const currentRequest = () => {
+    if (
+      session.requestVersion !== requestVersion ||
+      aiChatSessions.get(contextId) !== session ||
+      panelDisposed
+    )
+      return false;
+    if (!problem?.ocrRevision) return true;
+    if (
+      environment === props.environment &&
+      problem.lessonId === selectedLessonId.value &&
+      problems.value.some(
+        (p) =>
+          p.id === problem.id &&
+          p.lessonId === problem.lessonId &&
+          p.ocrRevision === problem.ocrRevision,
+      )
+    )
+      return true;
+    pendingMessage.status = 'failed';
+    pendingMessage.content = '课堂或题面已变化，本次分析已取消。';
+    return false;
+  };
 
   if (auto && problem) {
     void emitLocalNotice(
@@ -1525,16 +1657,17 @@ async function requestAiProposal(
         ? { problemId: problem.id, lessonId: problem.lessonId }
         : { contextId: session.contextId }),
       imageUrls,
+      ...(problem?.ocrRevision ? { ocrRevision: problem.ocrRevision } : {}),
       ...(imageUrls.length ? { imageSource: 'slide' as const } : {}),
       captureCurrentPage:
         !problem && includeInitialContext && session.captureCurrentPage,
       customPrompt: prompt,
       sessionId: session.id,
       retry,
-      ...(automatic ? {automatic: true} : {}),
+      ...(automatic ? { automatic: true } : {}),
     });
   } catch (error) {
-    if (session.requestVersion !== requestVersion) return;
+    if (!currentRequest()) return;
     pendingMessage.status = 'failed';
     pendingMessage.content = errorText(error);
     if (auto && problem) {
@@ -1548,7 +1681,27 @@ async function requestAiProposal(
     return;
   }
 
-  if (session.requestVersion !== requestVersion) return;
+  if (!currentRequest()) return;
+  if (problem?.ocrRevision && proposal.status === 'ready') {
+    // A save in another window may beat its broadcast to this renderer.
+    const fresh = auto
+      ? (
+          await window.yuketang.listProblems(problem.lessonId).catch(() => [])
+        ).find((p) => p.id === problem.id && p.lessonId === problem.lessonId)
+      : problem;
+    if (!currentRequest()) return;
+    if (
+      proposal.problemId !== problem.id ||
+      proposal.ocrRevision !== problem.ocrRevision ||
+      fresh?.ocrRevision !== problem.ocrRevision ||
+      (auto && fresh.status !== 'available')
+    ) {
+      pendingMessage.status = 'failed';
+      pendingMessage.content =
+        '无法核对最新题面，已跳过填入与提交。请刷新后重新分析。';
+      return;
+    }
+  }
   if (proposal.status === 'failed') {
     // A missing credential may have removed the last profile in the backend.
     try {
@@ -1556,7 +1709,7 @@ async function requestAiProposal(
     } catch {
       /* Keep the original generation error if availability cannot be read. */
     }
-    if (session.requestVersion !== requestVersion) return;
+    if (!currentRequest()) return;
   }
   pendingMessage.proposal = proposal;
   pendingMessage.status = proposal.status;
@@ -1741,6 +1894,7 @@ function useProposal(): void {
   const problem = selectedProblem.value;
   const proposal = latestSessionProposal(currentAiSession.value);
   const answer = proposal?.answer;
+  if (proposal?.ocrRevision !== problem?.ocrRevision) return;
   if (
     !problem ||
     !answer ||
@@ -1754,6 +1908,7 @@ function useProposal(): void {
     lessonId: problem.lessonId,
     problemId: problem.id,
     draft: answerValueToDraft(answer, problem.type),
+    ...(problem.ocrRevision ? { ocrRevision: problem.ocrRevision } : {}),
     proposalId: proposal.id,
   });
 }
@@ -2295,6 +2450,7 @@ async function onAvailableProblem(problem: ProblemContext): Promise<void> {
       props.environment !== environment ||
       selectedLessonId.value !== problem.lessonId ||
       !settings.value?.llmAutoGenerate ||
+      current?.ocrRevision !== problem.ocrRevision ||
       current?.status !== 'available' ||
       (current.deadlineAt && current.deadlineAt <= Date.now())
     ) {
@@ -2716,6 +2872,13 @@ function clamp(value: number, min: number, max: number): number {
                 >{{ selectedProblem.ocr.message }}</small
               >
             </div>
+            <OcrEditor
+              v-if="selectedProblem.ocrRevision && selectedProblem.lessonId === selectedLessonId"
+              :key="selectedProblem.ocrRevision"
+              :problem="selectedProblem"
+              :image="reviewImage"
+              :save="saveOcr"
+            />
             <div class="problem-shortcuts">
               <button type="button" @click="openProblemSlide">
                 查看所在课件页
@@ -2912,7 +3075,9 @@ function clamp(value: number, min: number, max: number): number {
                       ? '当前网页截图'
                       : !assignmentAiContext &&
                           selectedProblem?.ocr?.status === 'ready'
-                        ? 'OCR 题面 · 纯文本推理'
+                        ? selectedProblem.ocr.corrected
+                          ? '人工修订 · 纯文本推理'
+                          : 'OCR 题面 · 纯文本推理'
                         : '纯文本'
                 }}
               </small>

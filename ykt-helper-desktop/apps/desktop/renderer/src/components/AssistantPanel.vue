@@ -34,6 +34,7 @@ import {
 } from '@ykt/contracts';
 
 import AssignmentsPanel from './AssignmentsPanel.vue';
+import AiRequestDetails from './AiRequestDetails.vue';
 import CourseProgressPanel from './CourseProgressPanel.vue';
 import type { AssignmentAiDraft } from '../assignment-ai';
 import ClassroomSimulator from './ClassroomSimulator.vue';
@@ -430,6 +431,13 @@ const selectedAiImageSlides = computed(() => {
     .slice(0, 6);
 });
 
+const currentAiProfile = computed(
+  () =>
+    aiProfiles.value.find(
+      (item) => item.id === settings.value?.activeAiProfileId,
+    ) ?? aiProfiles.value[0],
+);
+
 const currentAiContextId = computed(
   () =>
     assignmentAiContext.value?.id ||
@@ -443,6 +451,8 @@ const currentAiSession = computed(() =>
     ? aiChatSessions.get(currentAiContextId.value)
     : undefined,
 );
+
+const lastAiRequest = computed(() => latestSessionProposal(currentAiSession.value));
 
 const hasSlideQuestionContext = computed(
   () =>
@@ -2962,6 +2972,23 @@ function clamp(value: number, min: number, max: number): number {
               />
             </div>
 
+            <AiRequestDetails
+              :key="currentAiSession?.id || currentAiContextId"
+              :profile="currentAiProfile"
+              :problem="assignmentAiContext ? undefined : selectedProblem"
+              :prompt="currentAiSession ? aiChatDraft : aiCustomPrompt"
+              :images="
+                lastAiRequest?.requestReport?.images ??
+                currentAiSession?.imageUrls.length ??
+                selectedAiImages.length
+              "
+              :previous-model="lastAiRequest?.model"
+              :capture="
+                currentAiSession?.captureCurrentPage ?? captureCurrentBrowserPage
+              "
+              :follow-up="Boolean(currentAiSession)"
+            />
+
             <template v-if="!currentAiSession">
               <label class="field-label">
                 {{
@@ -3102,6 +3129,10 @@ function clamp(value: number, min: number, max: number): number {
                           confidenceText(message.proposal.confidence)
                         }}</span>
                       </div>
+                      <AiRequestDetails
+                        v-if="message.proposal.requestReport"
+                        :report="message.proposal.requestReport"
+                      />
                       <details
                         v-if="
                           message.proposal.rawText && currentAiSession.problemId

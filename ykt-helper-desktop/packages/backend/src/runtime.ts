@@ -61,6 +61,7 @@ import { ProblemOcrService } from './services/problem-ocr-service.js';
 import { ProblemService } from './services/problem-service.js';
 import { OpenAiCompatibleProvider } from './llm/openai-compatible-provider.js';
 import type { AiProviderPlugin } from './llm/provider.js';
+import { withRequestReport } from './llm/request-report.js';
 import { systemClock } from './workflows/lesson-state-machine.js';
 
 const VERSION = '2.0.0';
@@ -202,7 +203,9 @@ class BaselineFacade implements YuketangFacade {
   async generateAnswerProposal(
     input: GenerateAnswerProposalInput,
   ): Promise<AnswerProposal> {
-    const proposal = await this.ai.generateProposal(input);
+    const proposal = await withRequestReport(() =>
+      this.ai.generateProposal(input),
+    );
     await this.storage.appendLog({
       level: proposal.status === 'ready' ? 'info' : 'warn',
       scope: 'ai',

@@ -26,6 +26,7 @@ import {
   type AiProviderPlugin,
 } from '../llm/provider.js';
 import { LlmSessionManager, type LlmTurn } from '../llm/session-manager.js';
+import { requestMetrics } from '../llm/request-report.js';
 import type { ProblemService } from './problem-service.js';
 import {
   usableOcr,
@@ -360,6 +361,7 @@ export class AiService {
         model,
         messages: turn.messages,
         signal: turn.signal,
+        ...requestMetrics.getStore()?.reasoning(turn.messages),
         ...(profile.temperature === null
           ? {}
           : { temperature: profile.temperature }),
@@ -521,6 +523,7 @@ export class AiService {
           ],
         },
       ],
+      ...requestMetrics.getStore()?.ocr(),
       ...(profile.temperature === null
         ? {}
         : { temperature: profile.temperature }),

@@ -56,6 +56,62 @@ function setup(collapsed = false) {
 }
 
 describe('classroom notice delivery', () => {
+  it.each([
+    [true, true, 1],
+    [true, false, 1],
+    [false, true, 1],
+    [false, false, 0],
+  ] as const)(
+    'delivers a single problem once with publish=%s and start=%s',
+    async (publish, start, count) => {
+      const { panel, api } = setup();
+      const play = vi.fn(async () => {});
+      vi.stubGlobal(
+        'Audio',
+        class {
+          play = play;
+        },
+      );
+      panel.applySettings({
+        ...DefaultAppSettings,
+        customNotifyAudioSrc: 'fixture',
+        notifyAssessmentPublishes: publish,
+        notifyProblemStarts: start,
+      });
+      const question = { ...notice, problemId: '11' };
+      await Promise.all([
+        panel.handleClassroomNotice({
+          ...question,
+          kind: 'assessment-publish',
+          dedupeKey: 'publish',
+        }),
+        panel.handleClassroomNotice(question),
+      ]);
+      expect(api.showNotification).toHaveBeenCalledTimes(count);
+      expect(play).toHaveBeenCalledTimes(count);
+      expect(panel.noticeToasts.value).toHaveLength(count);
+    },
+  );
+
+  it('keeps distinct lessons, questions, time windows and simulator runs separate', async () => {
+    const { panel, api } = setup();
+    const question = { ...notice, problemId: '11' };
+    for (const event of [
+      question,
+      { ...question, lessonId: 'another' },
+      { ...question, problemId: '12' },
+      { ...question, occurredAt: notice.occurredAt + 60_000 },
+      { ...notice, kind: 'assessment-publish', dedupeKey: 'group' },
+      ...['run-1', 'run-2'].map((dedupeKey) => ({
+        ...question,
+        lessonId: 'local-classroom-simulator',
+        dedupeKey,
+      })),
+    ])
+      await panel.handleClassroomNotice(event);
+    expect(api.showNotification).toHaveBeenCalledTimes(7);
+  });
+
   it('still sends native and popup notices when the sound API throws', async () => {
     const { panel, api } = setup();
     panel.applySettings({ ...DefaultAppSettings, notifySound: true });

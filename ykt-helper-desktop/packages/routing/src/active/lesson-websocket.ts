@@ -2,6 +2,7 @@ import type { BrowserEnvironment } from '@ykt/contracts';
 
 import type { NetworkRecorder } from '../recorder.js';
 import { hostAdapterFor } from './host-adapter.js';
+import { eventKey } from './lesson-event-key.js';
 
 export interface LessonSocket {
   onopen: (() => void) | null;
@@ -192,15 +193,4 @@ function parseMessage(value: unknown): unknown {
   } catch {
     return value;
   }
-}
-
-function eventKey(value: unknown): string {
-  if (typeof value === 'object' && value !== null) {
-    const event = value as Record<string, unknown>;
-    const explicit = event.eventId ?? event.messageId ?? event.id;
-    if (typeof explicit === 'string' || typeof explicit === 'number') {
-      return String(explicit);
-    }
-  }
-  return JSON.stringify(value) ?? String(value);
 }

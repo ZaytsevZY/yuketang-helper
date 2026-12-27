@@ -55,6 +55,7 @@ export type ClassroomNoticeKind =
 export interface ClassroomNotice {
   readonly kind: ClassroomNoticeKind;
   readonly lessonId: string;
+  readonly problemId?: string;
   readonly dedupeKey: string;
   readonly title: string;
   readonly detail: string;

@@ -2042,9 +2042,17 @@ async function testNotification(): Promise<void> {
 async function handleClassroomNotice(notice: ClassroomNotice): Promise<void> {
   const currentSettings = settings.value;
   if (!currentSettings?.notifyProblems || !noticeEnabled(notice.kind)) return;
-  const previous = seenNotices.get(notice.dedupeKey);
+  // Publish and start have independent switches but describe the same question.
+  // Keep simulation keys intact so separate runs remain independent.
+  const key =
+    notice.lessonId !== 'local-classroom-simulator' &&
+    notice.problemId &&
+    (notice.kind === 'assessment-publish' || notice.kind === 'problem-start')
+      ? JSON.stringify([notice.lessonId, notice.problemId])
+      : notice.dedupeKey;
+  const previous = seenNotices.get(key);
   if (previous !== undefined && notice.occurredAt - previous < 60_000) return;
-  seenNotices.set(notice.dedupeKey, notice.occurredAt);
+  seenNotices.set(key, notice.occurredAt);
   await deliverNotice(notice);
 }
 

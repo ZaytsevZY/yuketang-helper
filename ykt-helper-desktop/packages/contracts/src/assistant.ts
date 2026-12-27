@@ -72,6 +72,8 @@ export interface GenerateAnswerProposalInput {
   readonly imageSource?: 'slide' | 'browser-page';
   readonly captureCurrentPage?: boolean;
   readonly customPrompt?: string;
+  /** Reject a follow-up if the original context is no longer available. */
+  readonly requireSession?: boolean;
   readonly sessionId?: string;
   readonly retry?: boolean;
   readonly automatic?: boolean;

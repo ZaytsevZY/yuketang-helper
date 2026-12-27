@@ -107,6 +107,69 @@ async function setup(
 }
 
 describe('OCR session lifecycle', () => {
+  it.each(['{"answer":null,"failureReason":"not solved"}', '{"answer":"Z"}'])(
+    'preserves the previous reply after an invalid regeneration: %s',
+    async (invalid) => {
+      let calls = 0;
+      const { runtime, generate, requests } = await setup(async () =>
+        ++calls === 2 ? invalid : answer,
+      );
+      try {
+        expect((await generate({})).status).toBe('ready');
+        expect((await generate({ retry: true })).status).toBe('failed');
+        expect((await generate({ customPrompt: 'Explain' })).status).toBe(
+          'ready',
+        );
+        expect(requests.at(-1)?.messages).toContainEqual({
+          role: 'assistant',
+          content: answer,
+        });
+      } finally {
+        await runtime.stop();
+      }
+    },
+  );
+
+  it('retains explicit OCR even after failed follow-ups push the reply out of history', async () => {
+    let replies = 0;
+    const { runtime, generate, requests } = await setup(async ({ model }) => {
+      if (model === 'ocr') return 'Explicit image';
+      if (++replies > 1 && replies < 26) throw new Error('offline');
+      return answer;
+    });
+    try {
+      const [profile] = await runtime.facade.listAiProfiles();
+      await runtime.facade.updateAiProfileSelection({
+        id: profile!.id,
+        model: 'text',
+        visionModel: 'text',
+        ocrModel: 'ocr',
+        translationModel: 'text',
+        temperature: null,
+      });
+      const other = vi
+        .spyOn(runtime.problemOcr, 'text')
+        .mockResolvedValue('Different slide');
+      expect((await generate({ imageUrls: [originalImage] })).status).toBe(
+        'ready',
+      );
+      for (let i = 1; i <= 24; i++)
+        expect((await generate({ customPrompt: 'Follow ' + i })).status).toBe(
+          'failed',
+        );
+      expect((await generate({ customPrompt: 'Continue' })).status).toBe(
+        'ready',
+      );
+      expect(other).not.toHaveBeenCalled();
+      expect(JSON.stringify(requests.at(-1)?.messages)).toContain(
+        'Explicit image',
+      );
+      expect(requests.filter((r) => r.model === 'ocr')).toHaveLength(1);
+    } finally {
+      await runtime.stop();
+    }
+  });
+
   it('removes stale OCR when retry recognition fails and falls back to the new image', async () => {
     let ocrCalls = 0;
     const fixture = await setup(async ({ model }) => {

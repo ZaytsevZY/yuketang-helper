@@ -233,6 +233,7 @@ function registerIpc(): void {
         ...(input.customPrompt === undefined
           ? {}
           : { customPrompt: input.customPrompt }),
+        ...(input.requireSession ? { requireSession: true } : {}),
         ...(input.sessionId === undefined
           ? {}
           : { sessionId: input.sessionId }),
@@ -878,6 +879,8 @@ function assertGenerateProposalInput(
       typeof value.contextId !== 'string') ||
     (value.customPrompt !== undefined &&
       typeof value.customPrompt !== 'string') ||
+    (value.requireSession !== undefined &&
+      typeof value.requireSession !== 'boolean') ||
     (value.sessionId !== undefined && typeof value.sessionId !== 'string') ||
     (value.automatic !== undefined && typeof value.automatic !== 'boolean') ||
     (value.retry !== undefined && typeof value.retry !== 'boolean') ||

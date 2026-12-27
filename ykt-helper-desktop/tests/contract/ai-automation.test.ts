@@ -750,6 +750,62 @@ function setupPanel(settings: Record<string, boolean>, automationOwner = true) {
   return { panel, api, problem, emit, props };
 }
 
+it.each([false, true])(
+  'requires the original session after a failed first reply (retry=%s)',
+  async (retry) => {
+    const { panel, api, problem } = setupPanel({});
+    panel.selectedProblemId.value = problem.id;
+    await nextTick();
+    const original = await api.generateAnswerProposal({
+      problemId: problem.id,
+    });
+    api.generateAnswerProposal.mockClear().mockResolvedValueOnce({
+      ...original,
+      status: 'failed',
+      failureReason: 'offline',
+      answer: null,
+    });
+    await panel.analyzeProblem(false);
+    expect(api.generateAnswerProposal.mock.calls[0]![0]).not.toHaveProperty(
+      'requireSession',
+    );
+    if (retry) await panel.retryAiRequest();
+    else {
+      panel.aiChatDraft.value = 'Follow up';
+      await panel.sendAiFollowUp();
+    }
+    expect(api.generateAnswerProposal).toHaveBeenLastCalledWith(
+      expect.objectContaining({ requireSession: true, retry }),
+    );
+    expect(api.submitAnswer).not.toHaveBeenCalled();
+  },
+);
+
+it('keeps the last good reply until a retry succeeds and resets context on new chat', async () => {
+  const { panel, api, problem } = setupPanel({});
+  panel.selectedProblemId.value = problem.id;
+  await nextTick();
+  await panel.analyzeProblem(false);
+  const session = panel.currentAiSession.value;
+  const previous = session.messages[1];
+  expect(previous.status).toBe('ready');
+  api.generateAnswerProposal.mockRejectedValueOnce(new Error('expired'));
+  await panel.retryAiRequest();
+  expect(session.messages).toHaveLength(3);
+  expect(session.messages[1]).toBe(previous);
+  expect(session.messages[2].status).toBe('failed');
+  await panel.retryAiRequest();
+  expect(session.messages).toHaveLength(2);
+  expect(session.messages[1]).not.toBe(previous);
+  expect(session.messages[1].status).toBe('ready');
+  panel.startNewAiChat();
+  await panel.analyzeProblem(false);
+  expect(api.generateAnswerProposal.mock.calls.at(-1)![0]).not.toHaveProperty(
+    'requireSession',
+  );
+  expect(api.submitAnswer).not.toHaveBeenCalled();
+});
+
 it('prefills assignment extraction in AI without auto-send or leaking classroom/image context', async () => {
   const { panel, api, problem, emit, props } = setupPanel({
     aiAnalyzeLatestOnOpen: true,

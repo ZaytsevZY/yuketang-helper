@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 interface SessionState {
+  readonly lessonId?: string;
   readonly problemId: string;
   readonly messages: unknown[];
   readonly initialUserMessage: string;
@@ -11,6 +12,7 @@ interface SessionState {
 
 export interface BeginLlmTurnInput {
   readonly sessionId?: string;
+  readonly lessonId?: string;
   readonly problemId: string;
   readonly initialMessages: readonly unknown[];
   readonly userMessage: string;
@@ -37,6 +39,7 @@ export class LlmSessionManager {
     const isNewSession = !session;
     if (!session) {
       session = {
+        ...(input.lessonId !== undefined ? { lessonId: input.lessonId } : {}),
         problemId: input.problemId,
         messages: [...input.initialMessages],
         initialUserMessage: input.userMessage,
@@ -46,7 +49,10 @@ export class LlmSessionManager {
       };
       this.#sessions.set(sessionId, session);
     } else {
-      if (session.problemId !== input.problemId) {
+      if (
+        session.lessonId !== input.lessonId ||
+        session.problemId !== input.problemId
+      ) {
         throw new Error('AI 会话与当前题目不匹配。');
       }
       if (input.retry) {

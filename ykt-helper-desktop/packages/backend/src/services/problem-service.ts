@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import {
   ErrorCode,
   YuketangError,
@@ -21,25 +23,53 @@ export class ProblemService {
     ) => ProblemOcr | undefined,
   ) {}
 
-  getProblem(problemId: string): ProblemContext {
-    const match = this.repository.findProblem(problemId);
-    const problem = match?.session.getProblemContext(
-      problemId,
-      this.clock.now(),
-    );
-    if (!problem) {
+  getProblem(problemId: string, lessonId?: string): ProblemContext {
+    const session =
+      lessonId === undefined
+        ? this.repository.findProblem(problemId)?.session
+        : this.repository.getSession(lessonId);
+    const problem = session?.getProblemContext(problemId, this.clock.now());
+    if (!problem || problem.lessonId !== session?.lesson.id) {
       throw new YuketangError({
         code: ErrorCode.NotFound,
-        message: `Problem ${problemId} was not found.`,
+        message:
+          lessonId === undefined
+            ? `Problem ${problemId} was not found.`
+            : '当前课堂中未找到对应题目，请刷新后重试。',
       });
     }
     const ocr = this.getOcr?.(problem);
     return ocr ? { ...problem, ocr } : problem;
   }
 
+  // Keep an opaque revision with the proposal, without storing the slide URL.
+  revision(problem: ProblemContext): string {
+    const page = this.repository
+      .getSession(problem.lessonId)
+      ?.presentations.get(problem.presentationId)
+      ?.slides.find((slide) => slide.id === problem.slideId);
+    return createHash('sha256')
+      .update(
+        JSON.stringify([
+          problem.lessonId,
+          problem.id,
+          problem.presentationId,
+          problem.slideId,
+          problem.type,
+          problem.prompt,
+          problem.options,
+          problem.blanks,
+          problem.optionMappingIssue,
+          page?.problem?.id,
+          page?.imageUrl,
+        ]),
+      )
+      .digest('hex');
+  }
+
   validateAnswer(input: AnswerInput): ValidationResult {
     return this.answers.validate(
-      this.getProblem(input.problemId),
+      this.getProblem(input.problemId, input.lessonId),
       input.answer,
       input.allowOcrMappingMismatch === true,
       input.confirmedBy,
@@ -48,7 +78,7 @@ export class ProblemService {
 
   validateAnswerFormat(input: AnswerInput): ValidationResult {
     return this.answers.validateFormat(
-      this.getProblem(input.problemId),
+      this.getProblem(input.problemId, input.lessonId),
       input.answer,
       input.allowOcrMappingMismatch === true,
     );
@@ -60,7 +90,7 @@ export class ProblemService {
     const now = this.clock.now();
     return [...session.problems.keys()].flatMap((id) => {
       const problem = session.getProblemContext(id, now);
-      return problem ? [problem] : [];
+      return problem?.lessonId === lessonId ? [problem] : [];
     });
   }
 }

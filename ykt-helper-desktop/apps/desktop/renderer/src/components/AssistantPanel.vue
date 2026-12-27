@@ -323,6 +323,8 @@ let automationTimer: ReturnType<typeof setInterval> | undefined;
 let automationRunning = false;
 let lessonDataVersion = 0;
 let lessonSelectionVersion = 0;
+let slideSelectionVersion = 0;
+let draftVersion = 0;
 let lastAutoJoinAt = 0;
 let nextNoticeToastId = 1;
 let nextAiChatMessageId = 1;
@@ -345,7 +347,11 @@ const selectedLessonLabel = computed(() =>
 );
 
 const selectedProblem = computed(() =>
-  problems.value.find((problem) => problem.id === selectedProblemId.value),
+  problems.value.find(
+    (problem) =>
+      problem.id === selectedProblemId.value &&
+      problem.lessonId === selectedLessonId.value,
+  ),
 );
 
 const displayedQuestion = computed(() => {
@@ -635,13 +641,7 @@ watch([workspaceReady, () => props.navigationId], async ([ready, id]) => {
       return;
     }
     const previous = currentAiContextId.value;
-    if (selectedLessonId.value !== route.lessonId) {
-      selectedLessonId.value = route.lessonId;
-      problems.value = [];
-      presentations.value = [];
-      selectedProblemId.value = '';
-      selectedPresentationId.value = '';
-    }
+    selectedLessonId.value = route.lessonId;
     await loadLessonData();
     await nextTick();
     if (
@@ -753,34 +753,75 @@ onUnmounted(() => {
   subscriptions.forEach((unsubscribe) => unsubscribe());
   if (automationTimer) clearInterval(automationTimer);
   for (const timer of scheduledProblems.values()) clearTimeout(timer);
-  for (const timer of slideSelectionTimers.values()) clearTimeout(timer);
+  clearSlideTimers();
 });
+
+// Invalidate the previous classroom before any asynchronous read can fail.
+watch(
+  [() => props.environment, selectedLessonId, () => user.value?.id],
+  ([environment, , owner], [previousEnvironment, , previousOwner]) => {
+    if (owner !== previousOwner) {
+      answerDraftContextKey = '';
+      answerDrafts.clear();
+      aiChatSessions.clear();
+      seenAvailableProblems.clear();
+      assignmentAiContext.value = null;
+    }
+    lessonSelectionVersion++;
+    lessonDataVersion++;
+    clearMessages();
+    collectingLessonId.value = '';
+    collectionStatus.value = null;
+    problems.value = [];
+    presentations.value = [];
+    selectedProblemId.value = '';
+    clearSlideTimers();
+    selectedPresentationId.value = '';
+    selectedSlideId.value = '';
+    aiSlideSelection.value = [];
+    aiSlideContextId.value = '';
+    aiCustomPrompt.value = '';
+    slidePickerOpen.value = false;
+    for (const [key, timer] of scheduledProblems) {
+      clearTimeout(timer);
+      seenAvailableProblems.delete(key);
+    }
+    scheduledProblems.clear();
+    if (environment !== previousEnvironment || owner !== previousOwner) {
+      connectedLessonIds.clear();
+      lastAutoJoinAt = 0;
+    }
+  },
+  { flush: 'sync' },
+);
 
 watch(
   () => props.environment,
   async () => {
-    assignmentAiContext.value = null;
     if (!connectingLesson.value) selectedLessonId.value = '';
-    collectingLessonId.value = '';
-    collectionStatus.value = null;
-    aiSlideContextId.value = '';
-    problems.value = [];
-    presentations.value = [];
     await loadWorkspace();
   },
 );
 
-watch([() => props.environment, selectedLessonId, selectedProblemId], () => {
-  if (answerDraftContextKey) {
-    answerDrafts.set(answerDraftContextKey, {
-      draft: answerDraft.value,
-      proposalId: appliedProposalId.value,
-    });
-  }
-  assignmentAiContext.value = null;
-  if (selectedProblemId.value) aiSlideContextId.value = '';
-  resetAnswer();
-});
+watch(
+  [
+    () => props.environment,
+    selectedLessonId,
+    () => user.value?.id,
+    () => selectedProblem.value && problemDraftKey(selectedProblem.value),
+  ],
+  () => {
+    if (answerDraftContextKey) {
+      answerDrafts.set(answerDraftContextKey, {
+        draft: answerDraft.value,
+        proposalId: appliedProposalId.value,
+      });
+    }
+    assignmentAiContext.value = null;
+    if (selectedProblemId.value) aiSlideContextId.value = '';
+    resetAnswer();
+  },
+);
 watch(
   [workspaceReady, () => props.active, () => props.page],
   ([ready, active, page]) => {
@@ -799,21 +840,8 @@ watch(
     }
   },
 );
-watch(
-  () =>
-    JSON.stringify([
-      selectedProblem.value?.prompt,
-      selectedProblem.value?.options,
-      selectedProblem.value?.optionMappingIssue,
-    ]),
-  () => {
-    validation.value = undefined;
-    confirmed.value = false;
-    allowOcrMappingMismatch.value = false;
-    submissionMessage.value = '';
-  },
-);
 watch(answerDraft, () => {
+  draftVersion++;
   validation.value = undefined;
   allowOcrMappingMismatch.value = false;
   confirmed.value = false;
@@ -828,28 +856,42 @@ watch(
   },
 );
 
-watch(() => settings.value?.llmAutoGenerate, (enabled, before) => {
-  if (props.automationOwner === false) return;
-  if (!enabled) {
-    for (const timer of scheduledProblems.values()) clearTimeout(timer);
-    scheduledProblems.clear();
-  } else if (before === false) {
-    for (const problem of problems.value) seenAvailableProblems.delete(problem.id);
-  }
-});
+watch(
+  () => settings.value?.llmAutoGenerate,
+  (enabled, before) => {
+    if (props.automationOwner === false) return;
+    if (!enabled) {
+      for (const timer of scheduledProblems.values()) clearTimeout(timer);
+      scheduledProblems.clear();
+    } else if (before === false) {
+      for (const problem of problems.value)
+        seenAvailableProblems.delete(problemDraftKey(problem));
+    }
+  },
+);
 
 watch(selectedPresentationId, () => {
+  clearSlideTimers();
   selectedSlideId.value = selectedPresentation.value?.slides[0]?.id ?? '';
   aiSlideSelection.value = [];
   aiSlideContextId.value = '';
   slidePickerOpen.value = false;
-  ocrText.value = '';
 });
 
-watch(selectedSlideId, () => {
-  ocrText.value = '';
-  translatedText.value = '';
-});
+watch(
+  [
+    selectedLessonId,
+    selectedPresentationId,
+    selectedSlideId,
+    () => selectedSlide.value?.imageUrl,
+  ],
+  () => {
+    slideSelectionVersion++;
+    ocrText.value = '';
+    translatedText.value = '';
+  },
+  { flush: 'sync' },
+);
 
 async function loadWorkspace(): Promise<void> {
   const environment = props.environment;
@@ -945,25 +987,34 @@ async function connectLesson(): Promise<void> {
   const lessonId = selectedLessonId.value;
   if (!lessonId || connectingLesson.value) return;
   const environment = props.environment;
-  const selectionVersion = lessonSelectionVersion;
+  const version = lessonSelectionVersion;
+  // Opening the official tab can change the environment once during connection.
+  const current = () =>
+    !panelDisposed &&
+    selectedLessonId.value === lessonId &&
+    (lessonSelectionVersion === version ||
+      (props.environment !== environment &&
+        lessonSelectionVersion === version + 1));
   connectingLesson.value = true;
   try {
-    await run('connect', async () => {
-      await window.yuketang.connectLesson(environment, lessonId);
-      connectedLessonIds.clear();
-      connectedLessonIds.add(lessonId);
-      configurationChannel?.postMessage({
-        kind: 'connected-lesson',
-        id: lessonId,
-        environment: props.environment,
-      });
-      if (selectionVersion !== lessonSelectionVersion) return;
-      // Opening the official tab can change the browser's environment mid-call.
-      selectedLessonId.value = lessonId;
-      collectingLessonId.value = lessonId;
-      infoMessage.value = '已打开官方课堂，正在收集题目与课件';
-      await loadLessonData();
-    });
+    await run(
+      'connect',
+      async () => {
+        await window.yuketang.connectLesson(environment, lessonId);
+        if (!current()) return;
+        connectedLessonIds.clear();
+        connectedLessonIds.add(lessonId);
+        configurationChannel?.postMessage({
+          kind: 'connected-lesson',
+          id: lessonId,
+          environment: props.environment,
+        });
+        collectingLessonId.value = lessonId;
+        infoMessage.value = '已打开官方课堂，正在收集题目与课件';
+        await loadLessonData();
+      },
+      current,
+    );
   } finally {
     connectingLesson.value = false;
   }
@@ -995,28 +1046,42 @@ async function loadLessonData() {
   }
   // Problems and presentation refreshes are independent. A failed image/deck
   // read must not turn an acknowledged answer into an apparent submit failure.
+  const nextPresentations =
+    presentationResult.status === 'fulfilled'
+      ? presentationResult.value.filter((item) => item.lessonId === lessonId)
+      : presentations.value;
   if (problemResult.status === 'fulfilled') {
     const answered = new Map(
       problems.value
-        .filter((item) => item.status === 'answered')
-        .map((item) => [item.id, item]),
+        .filter(
+          (item) => item.lessonId === lessonId && item.status === 'answered',
+        )
+        .map((item) => [problemDraftKey(item), item]),
     );
-    problems.value = problemResult.value.map((item) => {
-      const previous = answered.get(item.id);
-      return previous && item.status !== 'answered'
-        ? { ...item, status: 'answered' as const, result: previous.result }
-        : item;
-    });
+    problems.value = problemResult.value
+      .filter((item) => item.lessonId === lessonId)
+      .map((item) => {
+        const previous = answered.get(
+          problemDraftKey(item, environment, nextPresentations),
+        );
+        return previous && item.status !== 'answered'
+          ? { ...item, status: 'answered' as const, result: previous.result }
+          : item;
+      });
+  } else if (presentationResult.status === 'fulfilled') {
+    // A failed problem read must not bind an old answer to a replaced image.
+    problems.value = problems.value.filter(
+      (item) =>
+        problemSlideUrl(item) === problemSlideUrl(item, nextPresentations),
+    );
   }
-  if (presentationResult.status === 'fulfilled')
-    presentations.value = presentationResult.value;
+  presentations.value = nextPresentations;
   if (
     problemResult.status === 'rejected' ||
     presentationResult.status === 'rejected'
   )
     errorMessage.value = '部分课堂数据同步失败，请刷新重试。';
   const nextProblems = problems.value;
-  const nextPresentations = presentations.value;
   if (
     !assignmentAiContext.value &&
     !aiSlideContextId.value &&
@@ -1044,29 +1109,35 @@ async function loadLessonData() {
   return problemResult.status === 'fulfilled';
 }
 
+function currentQuestion(
+  problem: ProblemContext,
+  key = problemDraftKey(problem),
+) {
+  return problems.value.find(
+    (item) => item.id === problem.id && problemDraftKey(item) === key,
+  );
+}
+
 function markSubmittedProblem(
   problem: ProblemContext,
   answer?: AnswerValue,
-): void {
-  if (selectedLessonId.value !== problem.lessonId) return;
+  key = problemDraftKey(problem),
+): boolean {
+  const current = currentQuestion(problem, key);
+  if (!current || current.lessonId !== selectedLessonId.value) return false;
   // Invalidate reads issued before the POST acknowledgment, then preserve this
   // monotonic answered state even if a cached read briefly returns old data.
   lessonDataVersion++;
   problems.value = problems.value.map((item) =>
-    item.id === problem.id
+    item === current
       ? { ...item, status: 'answered', result: answer ?? item.result }
       : item,
   );
+  return true;
 }
 
 function setLesson(id: string): void {
-  lessonSelectionVersion++;
   selectedLessonId.value = id;
-  selectedPresentationId.value = '';
-  selectedSlideId.value = '';
-  aiSlideSelection.value = [];
-  aiSlideContextId.value = '';
-  slidePickerOpen.value = false;
   void run('lesson-data', async () => {
     await loadLessonData();
   });
@@ -1107,15 +1178,15 @@ function openProblemSlide(): void {
 async function validateAnswer(): Promise<void> {
   const problem = selectedProblem.value;
   if (!problem) return;
-  const answer = answerDraft.value;
+  const input = {
+    lessonId: problem.lessonId,
+    problemId: problem.id,
+    answer: answerDraft.value,
+  };
+  const version = draftVersion;
   await run('validate', async () => {
-    const input = { problemId: problem.id, answer };
     const result = await window.yuketang.validateAnswer(input);
-    if (
-      selectedProblem.value?.id === problem.id &&
-      answer === answerDraft.value
-    )
-      validation.value = result;
+    if (version === draftVersion) validation.value = result;
   });
 }
 function openAiForProblem(): void {
@@ -1134,10 +1205,13 @@ function goToProblem(page: 'ai' | 'problems'): void {
 
 async function submitAnswer(forceRetry = false): Promise<void> {
   const problem = selectedProblem.value;
-  const environment = props.environment;
+  const selection = lessonSelectionVersion;
+  const version = draftVersion;
   if (!problem || !canSubmit.value) return;
+  const key = problemDraftKey(problem);
   await run('submit', async () => {
     const result = await window.yuketang.submitAnswer({
+      lessonId: problem.lessonId,
       problemId: problem.id,
       answer: answerDraft.value,
       ...(mappingWarning.value && allowOcrMappingMismatch.value
@@ -1151,14 +1225,14 @@ async function submitAnswer(forceRetry = false): Promise<void> {
           }
         : {}),
     });
+    if (selection !== lessonSelectionVersion || panelDisposed) return;
     if (result.status !== 'submitted')
       throw new Error('服务端未确认答案提交成功。');
     if (
-      environment !== props.environment ||
-      selectedLessonId.value !== problem.lessonId
+      !markSubmittedProblem(problem, undefined, key) ||
+      version !== draftVersion
     )
       return;
-    markSubmittedProblem(problem);
     const action = result.route === 'retry' ? '补交' : '提交';
     submissionMessage.value = result.proposalOutcome
       ? result.proposalOutcome.changed
@@ -1171,11 +1245,36 @@ async function submitAnswer(forceRetry = false): Promise<void> {
   });
 }
 
+function problemSlideUrl(problem: ProblemContext, decks = presentations.value) {
+  return decks
+    .find(
+      (deck) =>
+        deck.id === problem.presentationId &&
+        deck.lessonId === problem.lessonId,
+    )
+    ?.slides.find((slide) => slide.id === problem.slideId)?.imageUrl;
+}
+
 function problemDraftKey(
   problem: ProblemContext,
   environment = props.environment,
+  decks = presentations.value,
 ): string {
-  return JSON.stringify([environment, problem.lessonId, problem.id]);
+  // An ID can be reused. Timing, answer status and background OCR are not
+  // changes to the underlying question supplied by the classroom.
+  return JSON.stringify([
+    environment,
+    problem.lessonId,
+    problem.id,
+    problem.presentationId,
+    problem.slideId,
+    problemSlideUrl(problem, decks),
+    problem.type,
+    problem.prompt,
+    problem.options,
+    problem.blanks,
+    problem.optionMappingIssue,
+  ]);
 }
 
 function problemImageUrls(problem: ProblemContext): string[] {
@@ -1184,13 +1283,12 @@ function problemImageUrls(problem: ProblemContext): string[] {
       (item) => item.id === settings.value?.activeAiProfileId,
     ) ?? aiProfiles.value[0];
   if (profile && !supportsAutomaticImages(profile)) return [];
-  const imageUrl = presentations.value
-    .find((presentation) => presentation.id === problem.presentationId)
-    ?.slides.find((slide) => slide.id === problem.slideId)?.imageUrl;
+  const imageUrl = problemSlideUrl(problem);
   return imageUrl ? [imageUrl] : [];
 }
 
 function resetAnswer(): void {
+  draftVersion++;
   validation.value = undefined;
   allowOcrMappingMismatch.value = false;
   const problem = selectedProblem.value;
@@ -1216,14 +1314,18 @@ function resetAnswer(): void {
   submissionMessage.value = '';
 }
 
+function clearSlideTimers(): void {
+  for (const timer of slideSelectionTimers.values()) clearTimeout(timer);
+  slideSelectionTimers.clear();
+}
+
 function stepSlide(direction: -1 | 1): void {
   const presentation = selectedPresentation.value;
   const index = activeSlideIndex.value;
   if (!presentation || index === undefined || index < 0) return;
   const slide = presentation.slides[index + direction];
   if (!slide) return;
-  for (const timer of slideSelectionTimers.values()) clearTimeout(timer);
-  slideSelectionTimers.clear();
+  clearSlideTimers();
   if (aiSlideSelection.value.length === 1) aiSlideSelection.value = [];
   selectedSlideId.value = slide.id;
 }
@@ -1334,24 +1436,40 @@ function receiveSlides(slideIds: string[]): void {
 async function recognizeCurrentSlide(): Promise<void> {
   const imageUrl = selectedSlide.value?.imageUrl;
   if (!imageUrl) return;
-  await run('ocr', async () => {
-    const result = await window.yuketang.recognizeSlide({ imageUrl });
-    ocrText.value = result.text;
-    translatedText.value = '';
-    infoMessage.value = `已使用 ${result.model} 识别`;
-  });
+  const version = ++slideSelectionVersion;
+  const current = () => !panelDisposed && version === slideSelectionVersion;
+  await run(
+    'ocr',
+    async () => {
+      const result = await window.yuketang.recognizeSlide({ imageUrl });
+      if (!current()) return;
+      ocrText.value = result.text;
+      translatedText.value = '';
+      infoMessage.value = `已使用 ${result.model} 识别`;
+    },
+    current,
+  );
 }
 
 async function translateOcrText(): Promise<void> {
   if (!ocrText.value.trim()) return;
-  await run('translation', async () => {
-    const result = await window.yuketang.translateText({
-      text: ocrText.value,
-      targetLanguage: targetLanguage.value,
-    });
-    translatedText.value = result.text;
-    infoMessage.value = `已使用 ${result.model} 翻译`;
-  });
+  const version = ++slideSelectionVersion;
+  const input = { text: ocrText.value, targetLanguage: targetLanguage.value };
+  const current = () =>
+    !panelDisposed &&
+    version === slideSelectionVersion &&
+    input.text === ocrText.value &&
+    input.targetLanguage === targetLanguage.value;
+  await run(
+    'translation',
+    async () => {
+      const result = await window.yuketang.translateText(input);
+      if (!current()) return;
+      translatedText.value = result.text;
+      infoMessage.value = `已使用 ${result.model} 翻译`;
+    },
+    current,
+  );
 }
 
 async function analyzeProblem(
@@ -1457,6 +1575,7 @@ async function requestAiProposal(
   automatic = auto,
 ): Promise<void> {
   const environment = props.environment;
+  const selection = lessonSelectionVersion;
   const managedSubmitAtStart = agentAutoSubmitEnabled.value;
   clearMessages();
   let session = aiChatSessions.get(contextId);
@@ -1537,7 +1656,12 @@ async function requestAiProposal(
     if (session.requestVersion !== requestVersion) return;
     pendingMessage.status = 'failed';
     pendingMessage.content = errorText(error);
-    if (auto && problem) {
+    if (
+      auto &&
+      problem &&
+      selection === lessonSelectionVersion &&
+      !panelDisposed
+    ) {
       await emitLocalNotice(
         'auto-answer-failed',
         problem,
@@ -1558,10 +1682,20 @@ async function requestAiProposal(
     }
     if (session.requestVersion !== requestVersion) return;
   }
+  if (
+    problem &&
+    (!matchesProposal(problem, proposal) ||
+      !currentQuestion(problem, contextId))
+  ) {
+    pendingMessage.status = 'failed';
+    pendingMessage.content = 'AI 建议与当前课堂或题目不匹配。';
+    return;
+  }
   pendingMessage.proposal = proposal;
   pendingMessage.status = proposal.status;
   pendingMessage.content = proposalResponseText(proposal);
 
+  if (selection !== lessonSelectionVersion || panelDisposed) return;
   if (!auto) {
     if (currentAiContextId.value !== contextId) return;
     infoMessage.value =
@@ -1581,6 +1715,7 @@ async function requestAiProposal(
     try {
       await applyAutomaticProposal(problem, proposal);
     } catch (error) {
+      if (selection !== lessonSelectionVersion || panelDisposed) return;
       errorMessage.value = `Agent 提交失败：${errorText(error)}`;
       await emitLocalNotice(
         'auto-answer-failed',
@@ -1591,7 +1726,7 @@ async function requestAiProposal(
     }
     return;
   }
-  const current = problems.value.find((item) => item.id === problem.id);
+  const current = currentQuestion(problem, contextId);
   if (
     selectedLessonId.value !== problem.lessonId ||
     current?.status !== 'available' ||
@@ -1633,11 +1768,28 @@ async function requestAiProposal(
   );
 }
 
+function matchesProposal(problem: ProblemContext, proposal: AnswerProposal) {
+  return (
+    proposal.problemId === problem.id &&
+    (proposal.lessonId === undefined || proposal.lessonId === problem.lessonId)
+  );
+}
+
 async function applyAutomaticProposal(
   problem: ProblemContext,
   proposal: AnswerProposal,
 ): Promise<void> {
-  const environment = props.environment;
+  const selection = lessonSelectionVersion;
+  const submissionKey = problemDraftKey(problem);
+  const current = currentQuestion(problem, submissionKey);
+  if (
+    !matchesProposal(problem, proposal) ||
+    problem.lessonId !== selectedLessonId.value ||
+    current?.lessonId !== problem.lessonId ||
+    current.status === 'answered' ||
+    automaticSubmissions.has(submissionKey)
+  )
+    return;
   if (proposal.status !== 'ready' || !proposal.answer) {
     infoMessage.value = proposal.failureReason || '没有生成可提交的 AI 答案。';
     await emitLocalNotice(
@@ -1648,11 +1800,6 @@ async function applyAutomaticProposal(
     );
     return;
   }
-  if (
-    problems.value.find((item) => item.id === problem.id)?.status === 'answered'
-  )
-    return;
-
   if (selectedProblemId.value === problem.id) {
     answerDraft.value = answerValueToDraft(proposal.answer, problem.type);
     appliedProposalId.value = proposal.id;
@@ -1662,31 +1809,19 @@ async function applyAutomaticProposal(
     infoMessage.value = 'LLM 已生成答案，托管提交已关闭。';
     return;
   }
-  const current = problems.value.find((item) => item.id === problem.id);
-  const submissionKey = `${props.environment}:${problem.lessonId}:${problem.id}`;
-  if (
-    !current ||
-    current.lessonId !== selectedLessonId.value ||
-    current.status === 'answered' ||
-    automaticSubmissions.has(submissionKey)
-  )
-    return;
   automaticSubmissions.add(submissionKey);
   try {
     const result = await window.yuketang.submitAnswer({
+      lessonId: problem.lessonId,
       problemId: problem.id,
       answer: proposal.answer,
       proposalId: proposal.id,
       confirmedBy: 'agent',
     });
+    if (selection !== lessonSelectionVersion || panelDisposed) return;
     if (result.status !== 'submitted')
       throw new Error('服务端未确认答案提交成功。');
-    if (
-      environment !== props.environment ||
-      selectedLessonId.value !== problem.lessonId
-    )
-      return;
-    markSubmittedProblem(problem, proposal.answer);
+    if (!markSubmittedProblem(problem, proposal.answer, submissionKey)) return;
     if (selectedProblemId.value === problem.id) {
       appliedProposalId.value = '';
       confirmed.value = false;
@@ -1694,6 +1829,7 @@ async function applyAutomaticProposal(
     }
     infoMessage.value = 'Agent 已自动确认并提交答案';
     await loadLessonData();
+    if (selection !== lessonSelectionVersion || panelDisposed) return;
     await emitLocalNotice(
       'auto-answer-succeeded',
       problem,
@@ -1744,7 +1880,7 @@ function useProposal(): void {
   if (
     !problem ||
     !answer ||
-    proposal.problemId !== problem.id ||
+    !matchesProposal(problem, proposal) ||
     problem.lessonId !== selectedLessonId.value
   )
     return;
@@ -1827,7 +1963,7 @@ async function saveSettings(): Promise<void> {
   } else if (!wasAutoGenerateEnabled) {
     for (const problem of problems.value) {
       if (problem.status === 'available')
-        seenAvailableProblems.delete(problem.id);
+        seenAvailableProblems.delete(problemDraftKey(problem));
     }
     void automationTick();
   }
@@ -2227,23 +2363,36 @@ async function automationTick(): Promise<void> {
   if (props.automationOwner === false) return;
   const currentSettings = settings.value;
   if (!currentSettings || automationRunning) return;
+  const environment = props.environment;
+  let selection = lessonSelectionVersion;
+  const current = () =>
+    !panelDisposed &&
+    props.environment === environment &&
+    selection === lessonSelectionVersion;
   automationRunning = true;
   try {
     const now = Date.now();
     if (currentSettings.autoJoinEnabled && now - lastAutoJoinAt >= 5000) {
       lastAutoJoinAt = now;
-      const refreshedLessons = await window.yuketang.refreshLessons(
-        props.environment,
-      );
-      lessons.value = await window.yuketang.listLessons();
+      const refreshedLessons =
+        await window.yuketang.refreshLessons(environment);
+      if (!current()) return;
+      const nextLessons = await window.yuketang.listLessons();
+      if (!current()) return;
       const enteredLessonIds = await enterActiveLessons(
         refreshedLessons,
-        connectedLessonIds,
-        (lessonId) =>
-          window.yuketang.connectLesson(props.environment, lessonId),
+        new Set(connectedLessonIds),
+        async (lessonId) => {
+          if (current())
+            await window.yuketang.connectLesson(environment, lessonId);
+        },
       );
+      if (!current()) return;
+      lessons.value = nextLessons;
+      for (const id of enteredLessonIds) connectedLessonIds.add(id);
       if (!selectedLessonId.value && enteredLessonIds[0]) {
         selectedLessonId.value = enteredLessonIds[0];
+        selection = lessonSelectionVersion;
       }
     }
     if (
@@ -2251,17 +2400,18 @@ async function automationTick(): Promise<void> {
       !connectedLessonIds.has(selectedLessonId.value)
     )
       return;
-    await loadLessonData();
-    const nextProblems = problems.value;
-    for (const problem of nextProblems) {
+    if (!(await loadLessonData()) || !current()) return;
+    for (const problem of problems.value) {
+      const key = problemDraftKey(problem);
       if (
         problem.status !== 'available' ||
-        seenAvailableProblems.has(problem.id) ||
+        seenAvailableProblems.has(key) ||
         !currentSettings.llmAutoGenerate
       )
         continue;
-      seenAvailableProblems.add(problem.id);
+      seenAvailableProblems.add(key);
       await onAvailableProblem(problem);
+      if (!current()) return;
     }
   } catch {
     // Background polling is reflected by the next explicit refresh or diagnostic log.
@@ -2274,8 +2424,9 @@ async function onAvailableProblem(problem: ProblemContext): Promise<void> {
   const environment = props.environment;
   const currentSettings = settings.value;
   if (!currentSettings) return;
-  if (!currentSettings.llmAutoGenerate || scheduledProblems.has(problem.id))
-    return;
+  const key = problemDraftKey(problem, environment);
+  const selection = lessonSelectionVersion;
+  if (!currentSettings.llmAutoGenerate || scheduledProblems.has(key)) return;
   const delay =
     currentSettings.autoAnswerDelay +
     Math.floor(Math.random() * (currentSettings.autoAnswerRandomDelay + 1));
@@ -2289,8 +2440,9 @@ async function onAvailableProblem(problem: ProblemContext): Promise<void> {
     'LLM 答案生成已排队',
     `${Math.ceil(delay / 1000)} 秒后开始分析。`,
   );
+  if (selection !== lessonSelectionVersion || panelDisposed) return;
   const startAnalysis = async (): Promise<void> => {
-    const current = problems.value.find((item) => item.id === problem.id);
+    const current = currentQuestion(problem, key);
     if (
       props.environment !== environment ||
       selectedLessonId.value !== problem.lessonId ||
@@ -2298,7 +2450,7 @@ async function onAvailableProblem(problem: ProblemContext): Promise<void> {
       current?.status !== 'available' ||
       (current.deadlineAt && current.deadlineAt <= Date.now())
     ) {
-      scheduledProblems.delete(problem.id);
+      scheduledProblems.delete(key);
       return;
     }
     if (
@@ -2306,16 +2458,22 @@ async function onAvailableProblem(problem: ProblemContext): Promise<void> {
       (aiRequestPending.value && !currentAiSession.value?.lastAuto)
     ) {
       scheduledProblems.set(
-        problem.id,
+        key,
         setTimeout(() => void startAnalysis(), 500),
       );
       return;
     }
-    scheduledProblems.delete(problem.id);
+    scheduledProblems.delete(key);
     selectedProblemId.value = current.id;
     aiSlideSelection.value = [];
     try {
       await nextTick();
+      if (
+        selection !== lessonSelectionVersion ||
+        panelDisposed ||
+        !currentQuestion(current, key)
+      )
+        return;
       // Bind each request to its queued problem, even when another timer or
       // user selection changes the active problem before this tick completes.
       await requestAiProposal(
@@ -2330,7 +2488,7 @@ async function onAvailableProblem(problem: ProblemContext): Promise<void> {
     }
   };
   const timer = setTimeout(() => void startAnalysis(), delay);
-  scheduledProblems.set(problem.id, timer);
+  scheduledProblems.set(key, timer);
 }
 
 async function refreshLogs(): Promise<void> {
@@ -2344,15 +2502,22 @@ async function openSource(id: SourceModuleId): Promise<void> {
   await run('source', () => window.yuketang.openSourceModule(id));
 }
 
-async function run(key: string, action: () => Promise<void>): Promise<void> {
+async function run(
+  key: string,
+  action: () => Promise<void>,
+  current = () => true,
+): Promise<void> {
+  const version = draftVersion;
+  const isAnswer = key === 'validate' || key === 'submit';
   busy.value = key;
   clearMessages();
   try {
     await action();
   } catch (error) {
-    errorMessage.value = errorText(error);
+    if (current() && (!isAnswer || version === draftVersion))
+      errorMessage.value = errorText(error);
   } finally {
-    busy.value = '';
+    if (busy.value === key) busy.value = '';
   }
 }
 

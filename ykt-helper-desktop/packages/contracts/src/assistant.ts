@@ -78,6 +78,8 @@ export interface GenerateAnswerProposalInput {
 }
 
 export interface AnswerProposal {
+  readonly problemRevision?: string;
+  readonly lessonId?: string;
   readonly id: string;
   readonly sessionId: string;
   readonly problemId: string;

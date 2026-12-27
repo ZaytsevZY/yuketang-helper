@@ -260,7 +260,10 @@ async function dispatch(
     case CliRpcMethod.ProblemList:
       return facade.listProblems(stringValue(input.lessonId, 'lesson id'));
     case CliRpcMethod.ProblemGet:
-      return facade.getProblem(stringValue(input.id, 'problem id'));
+      return facade.getProblem(
+        stringValue(input.id, 'problem id'),
+        lessonScope(input).lessonId,
+      );
     case CliRpcMethod.AiAsk:
       return askAi(context, input, desktop);
     case CliRpcMethod.AnswerPropose: {
@@ -268,6 +271,7 @@ async function dispatch(
       const customPrompt = optionalString(input.customPrompt);
       return facade.generateAnswerProposal({
         problemId,
+        ...lessonScope(input),
         ...(customPrompt ? { customPrompt } : {}),
       });
     }
@@ -455,7 +459,9 @@ async function askAi(
   } else if (captureCurrentPage) {
     // The backend resolves the problem slide with the active profile. Keep
     // page capture a fallback only when no problem slide exists.
-    const problem = problemId ? await facade.getProblem(problemId) : null;
+    const problem = problemId
+      ? await facade.getProblem(problemId, lessonScope(input).lessonId)
+      : null;
     const hasSlide =
       problem &&
       (await facade.listPresentations(problem.lessonId)).some(
@@ -473,7 +479,7 @@ async function askAi(
 
   return facade.generateAnswerProposal({
     ...(problemId
-      ? { problemId }
+      ? { problemId, ...lessonScope(input) }
       : { contextId: contextId ?? `cli:${randomUUID()}` }),
     ...(imageUrls.length ? { imageUrls } : {}),
     ...(imageSource ? { imageSource } : {}),
@@ -638,6 +644,12 @@ function translateInput(value: Record<string, JsonValue>): TranslateTextInput {
   return { text, targetLanguage };
 }
 
+function lessonScope(input: Record<string, JsonValue>) {
+  return input.lessonId === undefined
+    ? {}
+    : { lessonId: stringValue(input.lessonId, 'lesson id') };
+}
+
 function answerInput(value: Record<string, JsonValue>): AnswerInput {
   const problemId = stringValue(value.problemId, 'problem id');
   if (value.answer === undefined || value.answer === null) {
@@ -647,6 +659,7 @@ function answerInput(value: Record<string, JsonValue>): AnswerInput {
   const proposalId = optionalString(value.proposalId);
   return {
     problemId,
+    ...lessonScope(value),
     answer: value.answer as AnswerInput['answer'],
     ...(typeof value.forceRetry === 'boolean'
       ? { forceRetry: value.forceRetry }

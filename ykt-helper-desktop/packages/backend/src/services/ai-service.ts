@@ -188,17 +188,14 @@ export class AiService {
   ): Promise<AnswerProposal> {
     const sessionId = input.sessionId?.trim() || randomUUID();
     const problem = input.problemId
-      ? this.problems.getProblem(input.problemId)
+      ? this.problems.getProblem(input.problemId, input.lessonId)
       : createQuestionContext(
           input.contextId?.trim() || `question:${sessionId}`,
           input.customPrompt ?? '',
         );
-    if (
-      input.problemId &&
-      input.lessonId !== undefined &&
-      input.lessonId !== problem.lessonId
-    )
-      throw new Error('题目所属课堂不一致，请刷新课堂后重试。');
+    const problemRevision = input.problemId
+      ? this.problems.revision(problem)
+      : '';
     const customQuestion = !input.problemId;
     const images = (input.imageUrls ?? []).filter(Boolean).slice(0, 6);
     const imageSource =
@@ -215,6 +212,7 @@ export class AiService {
       // Reserve the turn before any async preparation, including OCR.
       turn = this.#sessions.begin({
         sessionId,
+        lessonId: problem.lessonId,
         problemId: problem.id,
         initialMessages: customQuestion
           ? slideQuestionMessages(images, input.customPrompt ?? '')
@@ -372,6 +370,7 @@ export class AiService {
         return this.saveProposal({
           id: randomUUID(),
           sessionId,
+          lessonId: problem.lessonId,
           problemId: problem.id,
           status: answer ? 'ready' : 'failed',
           answer: answer ? { content: answer, pics: [] } : null,
@@ -387,9 +386,13 @@ export class AiService {
           createdAt: new Date().toISOString(),
         });
       }
+      const current = this.problems.getProblem(problem.id, problem.lessonId);
+      if (this.problems.revision(current) !== problemRevision)
+        throw new Error('题面已变化，请重新分析。');
       const parsed = parseProposal(problem, rawText);
       const validation = parsed.answer
         ? this.problems.validateAnswerFormat({
+            lessonId: problem.lessonId,
             problemId: problem.id,
             answer: parsed.answer,
           })
@@ -405,7 +408,9 @@ export class AiService {
       return this.saveProposal({
         id: randomUUID(),
         sessionId,
+        lessonId: problem.lessonId,
         problemId: problem.id,
+        problemRevision,
         status: failureReason ? 'failed' : 'ready',
         answer: validation?.normalizedAnswer ?? parsed.answer,
         explanation: parsed.explanation,
@@ -424,6 +429,7 @@ export class AiService {
       return this.saveProposal({
         id: randomUUID(),
         sessionId,
+        lessonId: problem.lessonId,
         problemId: problem.id,
         status: 'failed',
         answer: null,

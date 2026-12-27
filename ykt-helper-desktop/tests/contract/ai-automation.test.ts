@@ -59,6 +59,7 @@ describe('LLM automation settings', () => {
     expect(api.submitAnswer).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         problemId: problem.id,
+        lessonId: problem.lessonId,
         confirmedBy: 'agent',
       }),
     );
@@ -278,6 +279,119 @@ describe('LLM automation settings', () => {
     expect(panel.problems.value).toEqual([next]);
   });
 
+  it('clears stale content immediately on a failed switch and ignores other classroom rows', async () => {
+    const { panel, api, problem } = setupPanel({});
+    panel.problems.value = [{ ...problem, status: 'answered', result: ['B'] }];
+    panel.selectedProblemId.value = problem.id;
+    panel.presentations.value = [
+      { id: 'deck', lessonId: problem.lessonId, slides: [] },
+    ];
+    await nextTick();
+    expect(panel.answerDraft.value).toBe('B');
+    api.listProblems.mockRejectedValueOnce(new Error('offline'));
+    api.listPresentations.mockRejectedValueOnce(new Error('offline'));
+    panel.setLesson('other');
+    expect(panel.selectedProblem.value).toBeUndefined();
+    expect(panel.presentations.value).toEqual([]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(panel.errorMessage.value).toContain('同步失败');
+    expect(panel.answerDraft.value).toBe('');
+    expect(panel.canSubmit.value).toBe(false);
+    const next = { ...problem, lessonId: 'other' };
+    api.listProblems.mockResolvedValueOnce([problem, next]);
+    await panel.loadLessonData();
+    expect(panel.problems.value).toEqual([next]);
+    expect(panel.selectedProblem.value.status).toBe('available');
+  });
+
+  it('ignores a late validation even when lesson and answer change back', async () => {
+    const { panel, api, problem } = setupPanel({});
+    panel.selectedProblemId.value = problem.id;
+    await nextTick();
+    panel.answerDraft.value = 'A';
+    await nextTick();
+    const pending =
+      Promise.withResolvers<Awaited<ReturnType<typeof api.validateAnswer>>>();
+    api.validateAnswer.mockReturnValueOnce(pending.promise);
+    const validating = panel.validateAnswer();
+    expect(api.validateAnswer).toHaveBeenCalledWith({
+      lessonId: problem.lessonId,
+      problemId: problem.id,
+      answer: 'A',
+    });
+    for (const lessonId of ['other', problem.lessonId]) {
+      panel.selectedLessonId.value = lessonId;
+      api.listProblems.mockResolvedValueOnce([{ ...problem, lessonId }]);
+      await panel.loadLessonData();
+      await nextTick();
+    }
+    expect(panel.answerDraft.value).toBe('A');
+    pending.resolve({ valid: true, issues: [], normalizedAnswer: ['A'] });
+    await validating;
+    expect(panel.validation.value).toBeUndefined();
+  });
+
+  it('does not clear a different question draft or its confirmation on late manual success', async () => {
+    const { panel, api, problem } = setupPanel({});
+    const second = { ...problem, id: 'next' };
+    panel.problems.value = [problem, second];
+    panel.selectedProblemId.value = problem.id;
+    await nextTick();
+    panel.answerDraft.value = 'A';
+    await nextTick();
+    panel.confirmed.value = true;
+    const pending =
+      Promise.withResolvers<Awaited<ReturnType<typeof api.submitAnswer>>>();
+    api.submitAnswer.mockReturnValueOnce(pending.promise);
+    const submitting = panel.submitAnswer();
+    panel.selectedProblemId.value = second.id;
+    await nextTick();
+    panel.answerDraft.value = 'B';
+    await nextTick();
+    panel.confirmed.value = true;
+    panel.appliedProposalId.value = 'second-proposal';
+    pending.resolve({
+      problemId: problem.id,
+      status: 'submitted',
+      route: 'answer',
+      submittedAt: new Date().toISOString(),
+    });
+    await submitting;
+    expect(panel.problems.value[0].status).toBe('answered');
+    expect(panel.selectedProblem.value).toEqual(second);
+    expect(panel.answerDraft.value).toBe('B');
+    expect(panel.confirmed.value).toBe(true);
+    expect(panel.appliedProposalId.value).toBe('second-proposal');
+    expect(panel.submissionMessage.value).toBe('');
+  });
+
+  it('queues repeated IDs independently and rejects a proposal for another classroom', async () => {
+    const { panel, api, problem, emit } = setupPanel({
+      llmAutoGenerate: true,
+      llmManagedSubmit: true,
+      autoJoinEnabled: false,
+    });
+    panel.connectedLessonIds.add(problem.lessonId);
+    await panel.automationTick();
+    panel.selectedLessonId.value = 'other';
+    panel.connectedLessonIds.add('other');
+    api.listProblems.mockResolvedValueOnce([{ ...problem, lessonId: 'other' }]);
+    api.generateAnswerProposal.mockResolvedValueOnce({
+      ...(await api.generateAnswerProposal({ problemId: problem.id })),
+      lessonId: problem.lessonId,
+    } as AnswerProposal);
+    api.generateAnswerProposal.mockClear();
+    await panel.automationTick();
+    await vi.runAllTimersAsync();
+    expect(api.generateAnswerProposal).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ lessonId: 'other' }),
+    );
+    expect(api.submitAnswer).not.toHaveBeenCalled();
+    panel.useProposal();
+    expect(emit).not.toHaveBeenCalled();
+    expect(panel.answerDraft.value).toBe('');
+  });
+
   it('does not clear the next classroom draft when an earlier POST finishes late', async () => {
     const { panel, api, problem } = setupPanel({
       llmAutoGenerate: true,
@@ -480,6 +594,288 @@ describe('LLM automation settings', () => {
   });
 });
 
+describe('classroom changes during asynchronous work', () => {
+  it.each(['queued', 'analysis', 'receipt', 'reload', 'other deck'])(
+    'binds image-only questions to the actual slide during %s',
+    async (stage) => {
+      const { panel, api, problem } = setupPanel({
+        llmAutoGenerate: true,
+        llmManagedSubmit: true,
+      });
+      const imageProblem = { ...problem, prompt: '' };
+      api.listProblems.mockResolvedValue([imageProblem]);
+      const deck = (id: string, imageUrl: string) => ({
+        id,
+        lessonId: problem.lessonId,
+        slides: [{ id: problem.slideId, imageUrl }],
+      });
+      let owner = deck(problem.presentationId, 'a.png');
+      let other = deck('other', 'unrelated.png');
+      Object.assign(api, { listPresentations: async () => [other, owner] });
+      await panel.loadLessonData();
+      await nextTick();
+      const proposal = await api.generateAnswerProposal({
+        problemId: problem.id,
+      });
+      api.generateAnswerProposal.mockClear();
+      const reply = Promise.withResolvers<AnswerProposal>();
+      const receipt =
+        Promise.withResolvers<Awaited<ReturnType<typeof api.submitAnswer>>>();
+      if (stage === 'analysis' || stage === 'other deck')
+        api.generateAnswerProposal.mockReturnValueOnce(reply.promise);
+      if (stage === 'receipt')
+        api.submitAnswer.mockReturnValueOnce(receipt.promise);
+      const task =
+        stage === 'queued'
+          ? panel.onAvailableProblem(imageProblem)
+          : panel.analyzeProblem(true);
+      await vi.advanceTimersByTimeAsync(0);
+      if (stage === 'reload')
+        expect(panel.selectedProblem.value.status).toBe('answered');
+      if (stage === 'other deck') other = deck('other', 'b.png');
+      else owner = deck(problem.presentationId, 'b.png');
+      await panel.loadLessonData();
+      reply.resolve(proposal);
+      receipt.resolve({
+        problemId: problem.id,
+        status: 'submitted',
+        route: 'answer',
+        submittedAt: new Date().toISOString(),
+      });
+      await task;
+      await vi.runAllTimersAsync();
+      if (stage === 'queued')
+        expect(api.generateAnswerProposal).not.toHaveBeenCalled();
+      else
+        expect(api.generateAnswerProposal).toHaveBeenCalledWith(
+          expect.objectContaining({ imageUrls: ['a.png'] }),
+        );
+      expect(api.submitAnswer).toHaveBeenCalledTimes(
+        ['receipt', 'reload', 'other deck'].includes(stage) ? 1 : 0,
+      );
+      expect(panel.selectedProblem.value.status).toBe(
+        stage === 'other deck' ? 'answered' : 'available',
+      );
+      if (stage !== 'other deck') expect(panel.answerDraft.value).toBe('');
+    },
+  );
+
+  it.each(['refresh', 'list', 'enter'])(
+    'discards stale automatic connections during %s',
+    async (stage) => {
+      for (const change of ['environment', 'user']) {
+        const { panel, api, problem, props } = setupPanel({
+          autoJoinEnabled: true,
+          llmAutoGenerate: true,
+          llmManagedSubmit: true,
+        });
+        const gate = Promise.withResolvers<void>();
+        const lessons = [problem.lessonId, 'second'].map((id) => ({
+          id,
+          status: 'active',
+          title: id,
+        }));
+        const connectLesson = vi.fn(async () => {
+          if (stage === 'enter') await gate.promise;
+        });
+        Object.assign(api, {
+          connectLesson,
+          refreshLessons: async () => {
+            if (stage === 'refresh') await gate.promise;
+            return lessons;
+          },
+          listLessons: async () => {
+            if (props.environment !== BrowserEnvironment.Standard) return [];
+            if (stage === 'list') await gate.promise;
+            return lessons;
+          },
+          getSettings: async () => panel.settings.value,
+          listAiProfiles: async () => [],
+          getUser: async () => null,
+          getNetworkSnapshot: async () => ({ entries: [] }),
+        });
+        const tick = panel.automationTick();
+        await vi.advanceTimersByTimeAsync(0);
+        if (change === 'environment')
+          props.environment = BrowserEnvironment.Pro;
+        else panel.user.value = { id: 'next' };
+        await nextTick();
+        gate.resolve();
+        await tick;
+        await vi.runAllTimersAsync();
+        expect(connectLesson).toHaveBeenCalledTimes(stage === 'enter' ? 1 : 0);
+        expect(panel.connectedLessonIds.size).toBe(0);
+        expect(panel.lessons.value).toEqual([]);
+        expect(api.generateAnswerProposal).not.toHaveBeenCalled();
+        expect(api.submitAnswer).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'drops suggestions on question replacement (managed=%s)',
+    async (llmManagedSubmit) => {
+      const { panel, api, problem, emit } = setupPanel({
+        llmAutoGenerate: true,
+        llmManagedSubmit,
+      });
+      panel.selectedProblemId.value = problem.id;
+      await nextTick();
+      const proposal = await api.generateAnswerProposal({
+        problemId: problem.id,
+      });
+      const pending = Promise.withResolvers<AnswerProposal>();
+      api.generateAnswerProposal.mockReturnValueOnce(pending.promise);
+      const analysis = panel.analyzeProblem(true);
+      panel.problems.value = [{ ...problem, prompt: 'Different question' }];
+      await nextTick();
+      pending.resolve(proposal);
+      await analysis;
+      panel.useProposal();
+      expect(panel.currentAiSession.value).toBeUndefined();
+      expect(panel.answerDraft.value).toBe('');
+      expect(panel.appliedProposalId.value).toBe('');
+      expect(api.submitAnswer).not.toHaveBeenCalled();
+      expect(emit).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['before', 'after'])(
+    'keeps a replacement available if it arrives %s the receipt',
+    async (when) => {
+      const { panel, api, problem } = setupPanel({
+        llmAutoGenerate: true,
+        llmManagedSubmit: true,
+      });
+      panel.selectedProblemId.value = problem.id;
+      await nextTick();
+      const pending =
+        Promise.withResolvers<Awaited<ReturnType<typeof api.submitAnswer>>>();
+      api.submitAnswer.mockReturnValueOnce(pending.promise);
+      const submitting = panel.applyAutomaticProposal(
+        problem,
+        await api.generateAnswerProposal({ problemId: problem.id }),
+      );
+      const replacement = {
+        ...problem,
+        options: [...problem.options].reverse(),
+      };
+      api.listProblems.mockResolvedValue([replacement]);
+      if (when === 'before') await panel.loadLessonData();
+      pending.resolve({
+        problemId: problem.id,
+        status: 'submitted',
+        route: 'answer',
+        submittedAt: new Date().toISOString(),
+      });
+      await submitting;
+      await nextTick();
+      expect(panel.selectedProblem.value).toEqual(replacement);
+      expect(panel.answerDraft.value).toBe('');
+      expect(panel.appliedProposalId.value).toBe('');
+      expect(panel.submissionMessage.value).toBe('');
+    },
+  );
+
+  it.each(['proposal', 'receipt'])(
+    'ignores a late %s from the previous user',
+    async (stage) => {
+      const { panel, api, problem } = setupPanel({
+        llmAutoGenerate: true,
+        llmManagedSubmit: true,
+      });
+      panel.user.value = { id: 'previous' };
+      await panel.loadLessonData();
+      const proposal = await api.generateAnswerProposal({
+        problemId: problem.id,
+      });
+      const reply = Promise.withResolvers<AnswerProposal>();
+      const receipt =
+        Promise.withResolvers<Awaited<ReturnType<typeof api.submitAnswer>>>();
+      api.generateAnswerProposal.mockReturnValueOnce(reply.promise);
+      api.submitAnswer.mockReturnValueOnce(receipt.promise);
+      const pending =
+        stage === 'proposal'
+          ? panel.analyzeProblem(true)
+          : panel.applyAutomaticProposal(problem, proposal);
+      panel.user.value = { id: 'next' };
+      await panel.loadLessonData();
+      await nextTick();
+      panel.answerDraft.value = 'B';
+      await nextTick();
+      panel.confirmed.value = true;
+      reply.resolve(proposal);
+      receipt.resolve({
+        problemId: problem.id,
+        status: 'submitted',
+        route: 'answer',
+        submittedAt: new Date().toISOString(),
+      });
+      await pending;
+      expect(api.submitAnswer).toHaveBeenCalledTimes(
+        stage === 'proposal' ? 0 : 1,
+      );
+      expect(panel.selectedProblem.value.status).toBe('available');
+      expect(panel.answerDraft.value).toBe('B');
+      expect(panel.confirmed.value).toBe(true);
+      expect(panel.currentAiSession.value).toBeUndefined();
+      expect(panel.submissionMessage.value).toBe('');
+    },
+  );
+
+  it('does not broadcast an old connection after switching away and back', async () => {
+    const { panel, api, problem, postMessage } = setupPanel({});
+    const pending = Promise.withResolvers<void>();
+    Object.assign(api, { connectLesson: () => pending.promise });
+    const connecting = panel.connectLesson();
+    panel.selectedLessonId.value = 'other';
+    panel.selectedLessonId.value = problem.lessonId;
+    pending.resolve();
+    await connecting;
+    expect(postMessage).not.toHaveBeenCalled();
+    expect(panel.connectedLessonIds.size).toBe(0);
+    expect(api.listProblems).not.toHaveBeenCalled();
+  });
+
+  it.each(['recognizeCurrentSlide', 'translateOcrText'])(
+    'drops late %s after a round trip and cancels old slide clicks',
+    async (action) => {
+      const { panel, api, problem } = setupPanel({});
+      const pending = Promise.withResolvers<{ text: string; model: string }>();
+      Object.assign(api, {
+        recognizeSlide: () => pending.promise,
+        translateText: () => pending.promise,
+      });
+      panel.presentations.value = [
+        {
+          id: 'deck',
+          lessonId: problem.lessonId,
+          slides: [
+            { id: 'first', imageUrl: 'first' },
+            { id: 'next', imageUrl: 'next' },
+          ],
+        },
+      ];
+      panel.selectedPresentationId.value = 'deck';
+      await nextTick();
+      panel.ocrText.value = 'source';
+      const task = panel[action]();
+      panel.selectedSlideId.value = 'next';
+      panel.selectedSlideId.value = 'first';
+      pending.resolve({ text: 'obsolete', model: 'obsolete' });
+      await task;
+      expect(panel.ocrText.value).toBe('');
+      expect(panel.translatedText.value).toBe('');
+      expect(panel.infoMessage.value).not.toContain('obsolete');
+      panel.selectSlide({ ctrlKey: false }, 'next');
+      panel.selectedLessonId.value = 'other';
+      await vi.advanceTimersByTimeAsync(300);
+      expect(panel.selectedSlideId.value).toBe('');
+      expect(panel.aiSlideSelection.value).toEqual([]);
+    },
+  );
+});
+
 describe('question text and option labels', () => {
   it('shows OCR choices with their letters and keeps manual confirmation when OCR replaces raw text', async () => {
     const { panel, problem } = setupPanel({});
@@ -565,6 +961,7 @@ describe('question text and option labels', () => {
       await panel.submitAnswer();
       expect(api.submitAnswer).toHaveBeenCalledExactlyOnceWith({
         problemId: problem.id,
+        lessonId: problem.lessonId,
         answer: 'D',
       });
       expect(problem.options).toHaveLength(2);
@@ -615,6 +1012,7 @@ describe('question text and option labels', () => {
     await panel.submitAnswer();
     expect(api.submitAnswer).toHaveBeenCalledExactlyOnceWith({
       problemId: problem.id,
+      lessonId: problem.lessonId,
       answer: 'C',
       allowOcrMappingMismatch: true,
     });
@@ -662,6 +1060,7 @@ it('isolates AI sessions when two lessons reuse a problem ID', async () => {
   const first = panel.currentAiSession.value.id;
   panel.selectedLessonId.value = 'other';
   panel.problems.value = [{ ...problem, lessonId: 'other' }];
+  panel.selectedProblemId.value = problem.id;
   await nextTick();
   expect(panel.currentAiSession.value).toBeUndefined();
   await panel.analyzeProblem(false);
@@ -723,7 +1122,15 @@ function setupPanel(settings: Record<string, boolean>, automationOwner = true) {
     listPresentations: vi.fn(async () => []),
     getLessonCollectionStatus: vi.fn(async () => null),
   };
-  vi.stubGlobal('window', { yuketang: api });
+  const postMessage = vi.fn();
+  vi.stubGlobal(
+    'BroadcastChannel',
+    class {
+      postMessage = postMessage;
+      close = vi.fn();
+    },
+  );
+  vi.stubGlobal('window', { yuketang: api, BroadcastChannel });
   const scope = effectScope();
   scopes.push(scope);
   const emit = vi.fn();
@@ -745,9 +1152,9 @@ function setupPanel(settings: Record<string, boolean>, automationOwner = true) {
     autoAnswerRandomDelay: 0,
     notifyProblems: false,
   });
-  panel.problems.value = [problem];
   panel.selectedLessonId.value = problem.lessonId;
-  return { panel, api, problem, emit, props };
+  panel.problems.value = [problem];
+  return { panel, api, problem, emit, props, postMessage };
 }
 
 it('prefills assignment extraction in AI without auto-send or leaking classroom/image context', async () => {

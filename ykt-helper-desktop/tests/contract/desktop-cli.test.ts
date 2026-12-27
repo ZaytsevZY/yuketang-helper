@@ -463,6 +463,47 @@ describe('CLI command parity', () => {
     },
   );
 
+  it('passes an explicit lesson through CLI problem and answer operations', async () => {
+    const echo = vi.fn(async (input: unknown) => input);
+    const getProblem = vi.fn(async () => null);
+    const handler = handlerFor({
+      getProblem,
+      generateAnswerProposal: echo,
+      validateAnswer: echo,
+      submitAnswer: echo,
+    });
+    const ids = { lessonId: 'lesson', problemId: 'problem' };
+    await handler(CliRpcMethod.ProblemGet, {
+      id: ids.problemId,
+      lessonId: ids.lessonId,
+    });
+    expect(getProblem).toHaveBeenCalledWith('problem', 'lesson');
+    for (const method of [
+      CliRpcMethod.AiAsk,
+      CliRpcMethod.AnswerPropose,
+      CliRpcMethod.AnswerValidate,
+      CliRpcMethod.AnswerSubmit,
+    ]) {
+      expect(
+        await handler(method, {
+          ...ids,
+          prompt: 'explain',
+          answer: 'A',
+          commit: true,
+        }),
+      ).toMatchObject(ids);
+    }
+    await expectErrorCode(
+      handler(CliRpcMethod.AnswerSubmit, {
+        ...ids,
+        lessonId: ' ',
+        answer: 'A',
+        commit: true,
+      }),
+      'INVALID_ARGUMENT',
+    );
+  });
+
   it('prepares explicitly attached images for AI questions', async () => {
     const generateAnswerProposal = vi.fn(async (input: unknown) => input);
     const prepareImage = vi.fn(async (url: string) => `prepared:${url}`);

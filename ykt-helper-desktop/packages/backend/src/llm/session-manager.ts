@@ -7,6 +7,8 @@ interface SessionState {
   initialMessageCount: number;
   requestVersion: number;
   activeRequest: AbortController | undefined;
+  automaticSlide: LlmTurn['automaticSlide'];
+  imageModelKey: string | undefined;
 }
 
 export interface BeginLlmTurnInput {
@@ -24,6 +26,9 @@ export interface LlmTurn {
   readonly signal: AbortSignal;
   readonly isNewSession: boolean;
   readonly initialUserMessage: string;
+  readonly automaticSlide:
+    { readonly extraImages: readonly string[] } | undefined;
+  readonly imageModelKey: string | undefined;
 }
 
 export class LlmSessionManager {
@@ -43,6 +48,8 @@ export class LlmSessionManager {
         initialMessageCount: input.initialMessages.length,
         requestVersion: 0,
         activeRequest: undefined,
+        automaticSlide: undefined,
+        imageModelKey: undefined,
       };
       this.#sessions.set(sessionId, session);
     } else {
@@ -71,6 +78,8 @@ export class LlmSessionManager {
       signal: controller.signal,
       isNewSession,
       initialUserMessage: session.initialUserMessage,
+      automaticSlide: session.automaticSlide,
+      imageModelKey: session.imageModelKey,
     };
   }
 
@@ -85,12 +94,32 @@ export class LlmSessionManager {
     }
   }
 
-  replaceInitialMessages(turn: LlmTurn, messages: readonly unknown[]): LlmTurn {
+  expectSlide(turn: LlmTurn, extraImages: readonly string[]): void {
+    this.assertCurrent(turn);
+    this.#sessions.get(turn.sessionId)!.automaticSlide = {
+      extraImages: [...extraImages],
+    };
+  }
+
+  replaceInitialMessages(
+    turn: LlmTurn,
+    messages: readonly unknown[],
+    automaticSlide?: LlmTurn['automaticSlide'],
+    imageModelKey?: string,
+  ): LlmTurn {
     this.assertCurrent(turn);
     const session = this.#sessions.get(turn.sessionId)!;
     session.messages.splice(0, session.initialMessageCount, ...messages);
     session.initialMessageCount = messages.length;
-    return { ...turn, messages: [...session.messages] };
+    session.automaticSlide = automaticSlide;
+    // Only a completed request can confirm support for the replacement images.
+    session.imageModelKey = undefined;
+    return {
+      ...turn,
+      automaticSlide,
+      imageModelKey,
+      messages: [...session.messages],
+    };
   }
 
   complete(turn: LlmTurn, content: string): boolean {
@@ -103,6 +132,7 @@ export class LlmSessionManager {
     )
       return false;
     session.activeRequest = undefined;
+    if (content.trim()) session.imageModelKey = turn.imageModelKey;
     session.messages.push({ role: 'assistant', content });
     return true;
   }

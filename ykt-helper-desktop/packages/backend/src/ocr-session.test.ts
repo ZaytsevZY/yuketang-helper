@@ -25,6 +25,7 @@ async function setup(
     body: RequestBody,
     signal: AbortSignal | null | undefined,
   ) => Promise<string>,
+  prepareOcrImage?: () => Promise<string>,
 ) {
   const lessons = new InMemoryLessonRepository();
   const lesson = lessons.upsertLesson({
@@ -43,7 +44,7 @@ async function setup(
         id: 'slide',
         index: 0,
         title: '',
-        imageUrl: null,
+        imageUrl: prepareOcrImage ? 'https://example.com/slide.png' : null,
         problem: {
           id: 'problem',
           lessonId: 'lesson',
@@ -61,11 +62,13 @@ async function setup(
   const requests: RequestBody[] = [];
   const runtime = new BackendRuntime({
     lessons,
+    ...(prepareOcrImage ? { prepareOcrImage } : {}),
     fetcher: vi.fn(async (url, init) => {
       if (String(url).endsWith('/models'))
         return Response.json({
           data: [
             { id: 'text' },
+            { id: 'gpt-test' },
             { id: 'vision', input_modalities: ['text', 'image'] },
             { id: 'ocr', input_modalities: ['text', 'image'] },
           ],
@@ -235,6 +238,228 @@ describe('OCR session lifecycle', () => {
     } finally {
       release.resolve(answer);
       await fixture.runtime.stop();
+    }
+  });
+
+  it('refreshes an automatic slide and expired OCR even in a newer session', async () => {
+    const prepare = vi.fn(async () => originalImage);
+    let text = 'OLD OCR';
+    const { runtime, requests, generate } = await setup(
+      async ({ model }) => (model === 'ocr' ? text : answer),
+      prepare,
+    );
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    try {
+      await runtime.facade.generateAnswerProposal({ problemId: 'problem' });
+      clock.mockReturnValue(start + 6 * 86400000);
+      await generate({ customPrompt: 'Original request' });
+      expect(requests.map((r) => r.model)).toEqual(['ocr', 'vision', 'vision']);
+      expect(JSON.stringify(requests.at(-1)?.messages)).toContain('OLD OCR');
+
+      clock.mockReturnValue(start + 8 * 86400000);
+      prepare.mockResolvedValue(updatedImage);
+      text = 'NEW OCR';
+      const result = await generate({ retry: true });
+      expect(result.status).toBe('ready');
+      expect(requests.slice(3).map((r) => r.model)).toEqual(['ocr', 'vision']);
+      const messages = JSON.stringify(requests.at(-1)?.messages);
+      expect(messages).toContain('Original request');
+      expect(messages).toContain(updatedImage);
+      expect(messages).toContain('NEW OCR');
+      expect(messages).not.toContain(originalImage);
+      expect(messages).not.toContain('OLD OCR');
+    } finally {
+      clock.mockRestore();
+      await runtime.stop();
+    }
+  });
+
+  it('stops on slide download failure and reuses valid OCR when the retry recovers', async () => {
+    const extra = 'data:image/png;base64,ZXh0cmE=';
+    const prepare = vi.fn(async () => originalImage);
+    const { runtime, requests, generate } = await setup(
+      async ({ model }) => (model === 'ocr' ? 'Cached OCR' : answer),
+      prepare,
+    );
+    try {
+      await generate({ imageUrls: [originalImage, extra] });
+      prepare.mockClear();
+      await generate({ customPrompt: 'Follow-up' });
+      expect(prepare).not.toHaveBeenCalled();
+      prepare.mockRejectedValueOnce(new Error('Slide unavailable'));
+      expect((await generate({ retry: true })).status).toBe('failed');
+      expect(requests).toHaveLength(3);
+      prepare.mockResolvedValue(updatedImage);
+      expect((await generate({ retry: true })).status).toBe('ready');
+      expect(requests.slice(3).map((r) => r.model)).toEqual(['vision']);
+      const messages = JSON.stringify(requests.at(-1)?.messages);
+      expect(messages).toContain('Follow-up');
+      expect(messages).toContain(extra);
+      expect(messages).toContain('Cached OCR');
+      expect(messages).toContain(updatedImage);
+      expect(messages).not.toContain(originalImage);
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  it('retries a failed first slide download alongside the original attachments', async () => {
+    const prepare = vi
+      .fn(async () => originalImage)
+      .mockRejectedValueOnce(new Error('Slide unavailable'));
+    const { runtime, requests, generate } = await setup(
+      async ({ model }) => (model === 'ocr' ? 'Slide OCR' : answer),
+      prepare,
+    );
+    try {
+      const first = await generate({ imageUrls: [updatedImage] });
+      expect(first.status).toBe('failed');
+      expect(requests).toHaveLength(0);
+      expect((await generate({ retry: true })).status).toBe('ready');
+      expect(requests.map((r) => r.model)).toEqual(['ocr', 'vision']);
+      const messages = JSON.stringify(requests.at(-1)?.messages);
+      expect(messages).toContain(originalImage);
+      expect(messages).toContain(updatedImage);
+      expect(messages).toContain('Slide OCR');
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  it.each(['automatic', 'explicit'])(
+    'does not resend %s images after switching to a text-only model',
+    async (kind) => {
+      const { runtime, requests, generate } = await setup(
+        async ({ model }) => (model === 'ocr' ? 'OCR' : answer),
+        async () => originalImage,
+      );
+      try {
+        const first = await generate({});
+        if (kind === 'explicit')
+          await generate({ retry: true, imageUrls: [updatedImage] });
+        const before = requests.length;
+        await runtime.facade.updateAiProfileSelection({
+          id: first.profileId,
+          model: 'text',
+          visionModel: 'text',
+          ocrModel: 'text',
+          translationModel: 'text',
+          temperature: null,
+        });
+        expect((await generate({ customPrompt: 'Follow-up' })).status).toBe(
+          'failed',
+        );
+        expect((await generate({ retry: true })).status).toBe('failed');
+        expect(requests).toHaveLength(before);
+        expect(
+          (await generate({ retry: true, imageUrls: [updatedImage] })).status,
+        ).toBe('ready');
+        expect(JSON.stringify(requests.at(-1)?.messages)).toContain(
+          updatedImage,
+        );
+      } finally {
+        await runtime.stop();
+      }
+    },
+  );
+
+  it('rejects a placeholder when changing from vision to independent OCR and the slide expires', async () => {
+    const prepare = vi.fn(async () => originalImage);
+    const { runtime, requests, generate } = await setup(
+      async ({ model }) => (model === 'ocr' ? 'OLD OCR' : answer),
+      prepare,
+    );
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+    try {
+      const first = await generate({});
+      expect(first.status).toBe('ready');
+      await runtime.facade.updateAiProfileSelection({
+        id: first.profileId,
+        model: 'text',
+        visionModel: 'text',
+        ocrModel: 'ocr',
+        translationModel: 'text',
+        temperature: null,
+      });
+      clock.mockReturnValue(Date.now() + 8 * 86400000);
+      prepare.mockRejectedValueOnce(new Error('Slide unavailable'));
+      expect(await generate({ retry: true })).toMatchObject({
+        status: 'failed',
+        failureReason: expect.stringContaining('题目缺少文字题干'),
+      });
+      expect(requests).toHaveLength(2);
+    } finally {
+      clock.mockRestore();
+      await runtime.stop();
+    }
+  });
+
+  it('keeps an explicit replacement image on subsequent retries', async () => {
+    const prepare = vi.fn(async () => originalImage);
+    const { runtime, requests, generate } = await setup(
+      async ({ model }) => (model === 'ocr' ? 'OCR' : answer),
+      prepare,
+    );
+    try {
+      await generate({});
+      prepare.mockClear();
+      await generate({ retry: true, imageUrls: [updatedImage] });
+      await generate({ retry: true });
+      expect(prepare).not.toHaveBeenCalled();
+      expect(requests.map((r) => r.model)).toEqual([
+        'ocr',
+        'vision',
+        'ocr',
+        'vision',
+        'vision',
+      ]);
+      const messages = JSON.stringify(requests.at(-1)?.messages);
+      expect(messages).toContain(updatedImage);
+      expect(messages).not.toContain(originalImage);
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  it('retains an accepted image for the same ID-only model on follow-up and retry', async () => {
+    const { runtime, requests } = await setup(async () => answer);
+    try {
+      const f = runtime.facade;
+      const [profile] = await f.listAiProfiles();
+      const select = (model: string) =>
+        f.updateAiProfileSelection({
+          id: profile!.id,
+          model,
+          visionModel: model,
+          ocrModel: model,
+          translationModel: model,
+          temperature: null,
+        });
+      await select('gpt-test');
+      const input = {
+        contextId: 'slide',
+        sessionId: 'chat',
+        customPrompt: 'Explain',
+      };
+      for (const extra of [
+        { imageUrls: [originalImage] },
+        { customPrompt: 'Follow-up' },
+        { retry: true },
+      ]) {
+        const result = await f.generateAnswerProposal({ ...input, ...extra });
+        expect(result.status).toBe('ready');
+        expect(JSON.stringify(requests.at(-1)?.messages)).toContain(
+          originalImage,
+        );
+      }
+      await select('text');
+      expect(
+        (await f.generateAnswerProposal({ ...input, retry: true })).status,
+      ).toBe('failed');
+      expect(requests).toHaveLength(3);
+    } finally {
+      await runtime.stop();
     }
   });
 });

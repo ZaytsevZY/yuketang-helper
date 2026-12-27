@@ -2,7 +2,6 @@ import {
   ErrorCode,
   YuketangError,
   type AnswerInput,
-  type AnswerValue,
   type BrowserEnvironment,
   type ClassroomNotice,
   type ClassroomSimulationAction,
@@ -15,6 +14,7 @@ import {
   type UserProfile,
 } from '@ykt/contracts';
 import {
+  YuketangApiError,
   normalizeTimestamp,
   type ActiveLesson,
   type BrowserArchivedPresentationObservation,
@@ -28,7 +28,11 @@ import {
   systemClock,
   type Clock,
 } from '../workflows/lesson-state-machine.js';
-import { AnswerService, planSubmission } from './answer-service.js';
+import {
+  AnswerService,
+  planSubmission,
+  type SubmissionPlan,
+} from './answer-service.js';
 import { ProblemService } from './problem-service.js';
 import { getRealtimeEvent, findEntity, firstText } from './classroom-events.js';
 
@@ -51,6 +55,7 @@ export class ActiveLessonService {
     Map<string, Record<string, unknown>>
   >();
   readonly #pendingPublishes = new Map<string, Record<string, unknown>[]>();
+  readonly #submitting = new Set<string>();
   readonly #connectedLessons = new Map<BrowserEnvironment, string>();
   #simulation: ClassroomSimulationState = {
     lessonId: simulationLessonId,
@@ -59,6 +64,9 @@ export class ActiveLessonService {
     publishedProblemIds: [],
     lastEvent: '尚未启动',
   };
+  readonly #simulationNoticeTimes = new Map<string, number>();
+  #simulationQueue: Promise<unknown> = Promise.resolve();
+  #simulationRound = 0;
 
   constructor(
     private readonly client: YuketangActiveClient,
@@ -69,7 +77,9 @@ export class ActiveLessonService {
     private readonly onPresentation: (
       presentation: Presentation,
     ) => void = () => {},
-    getOcr?: (problem: ProblemContext) => ProblemOcr | undefined,
+    private readonly getOcr?: (
+      problem: ProblemContext,
+    ) => ProblemOcr | undefined,
   ) {
     this.#problems = new ProblemService(
       repository,
@@ -123,6 +133,12 @@ export class ActiveLessonService {
     environment: BrowserEnvironment,
     lessonId: string,
   ): Promise<BrowserEnvironment> {
+    if (isClassroomSimulationLesson(lessonId)) {
+      throw new YuketangError({
+        code: ErrorCode.InvalidArgument,
+        message: '模拟课堂不能作为线上课堂连接。',
+      });
+    }
     const remote =
       this.#remoteLessons.get(lessonId) ??
       this.archivedLessonForBrowserCollection(lessonId);
@@ -201,6 +217,37 @@ export class ActiveLessonService {
         message: validation.issues.join('; '),
       });
     }
+    this.assertSimulationTarget(input, problem.lessonId);
+    // Simulated answers use the same validation and routing, but never a client.
+    if (isClassroomSimulationLesson(problem.lessonId)) {
+      const session = this.repository.getSession(problem.lessonId);
+      if (
+        session?.lesson.status !== 'active' ||
+        this.#simulation.status !== 'active' ||
+        problem.status === 'locked'
+      ) {
+        throw new YuketangError({
+          code: ErrorCode.Conflict,
+          message: '模拟课堂未进行或题目尚未发布。',
+        });
+      }
+      const now = this.clock.now();
+      const { route } = planSubmission({
+        problem,
+        answer: validation.normalizedAnswer,
+        now,
+        startTime: problem.unlockedAt,
+        endTime: problem.deadlineAt,
+        forceRetry: input.forceRetry === true || problem.status === 'expired',
+      });
+      session.answerProblem(problem.id, validation.normalizedAnswer);
+      return {
+        problemId: problem.id,
+        status: 'submitted',
+        route,
+        submittedAt: new Date(now).toISOString(),
+      };
+    }
     const environment = this.#environments.get(problem.lessonId);
     if (!environment) {
       throw new YuketangError({
@@ -208,43 +255,130 @@ export class ActiveLessonService {
         message: 'Lesson is not connected.',
       });
     }
-    const route = await this.#submitWithTokenRefresh(
-      environment,
-      problem,
-      validation.normalizedAnswer,
-      input.forceRetry ?? false,
-    );
-    this.repository
-      .getSession(problem.lessonId)
-      ?.answerProblem(problem.id, validation.normalizedAnswer);
-    return {
-      problemId: problem.id,
-      status: 'submitted',
-      route,
-      submittedAt: new Date(this.clock.now()).toISOString(),
+    const { lessonId, id } = problem;
+    const session = this.repository.getSession(lessonId);
+    if (!session) throw new Error('课堂已切换，请刷新后重试。');
+    const key = JSON.stringify([lessonId, id]);
+    if (this.#submitting.has(key))
+      throw new Error('该题正在提交，请等待结果。');
+
+    const answer = validation.normalizedAnswer;
+    const userId = this.client.sessions.userId(environment);
+    const sameUser = () =>
+      userId === null || this.client.sessions.userId(environment) === userId;
+    const connected = this.#connectedLessons.get(environment);
+    const ended = session.lesson.status === 'ended';
+    // Only timing may change without invalidating the user's current answer.
+    const source = (p: ProblemContext) => {
+      const deck = session.presentations.get(p.presentationId);
+      const page = deck?.slides.find((slide) => slide.id === p.slideId);
+      return JSON.stringify([
+        p.lessonId,
+        p.presentationId,
+        p.slideId,
+        p.type,
+        p.prompt,
+        p.options,
+        p.blanks,
+        p.optionMappingIssue,
+        !!deck,
+        !!page,
+        page?.problem?.id,
+        page?.imageUrl,
+      ]);
     };
+    const original = source(problem);
+    const previousResult = JSON.stringify(problem.result);
+    const recognizedSource = (ocr?: ProblemOcr) =>
+      ocr?.status === 'ready'
+        ? JSON.stringify([ocr.text, ocr.prompt, ocr.options])
+        : undefined;
+    const recognized = recognizedSource(problem.ocr);
+    const prepare = () => {
+      if (
+        !sameUser() ||
+        this.repository.getSession(lessonId) !== session ||
+        this.#environments.get(lessonId) !== environment ||
+        this.#connectedLessons.get(environment) !== connected ||
+        (!ended && session.lesson.status === 'ended')
+      )
+        throw new Error('课堂已结束、已切换或账号已变化，请刷新后核对。');
+      const now = this.clock.now();
+      const latest = session.getProblemContext(id, now);
+      if (!latest || source(latest) !== original)
+        throw new Error('题面已变化，请重新核对答案。');
+      if (
+        JSON.stringify(latest.result) !== previousResult ||
+        (latest.status === 'answered' && problem.status !== 'answered') ||
+        (latest.status === 'locked' && problem.status !== 'locked')
+      )
+        throw new Error('题目作答状态已变化，请刷新后核对。');
+      // OCR can finish during credential loading and invalidate a managed answer.
+      if (input.confirmedBy === 'agent') {
+        const ocr = this.getOcr?.(latest) ?? latest.ocr;
+        if (ocr?.status === 'ready' && ocr.optionMappingIssue)
+          throw new Error(ocr.optionMappingIssue);
+        if (recognized !== undefined && recognizedSource(ocr) !== recognized)
+          throw new Error('OCR 题面已变化，请重新核对答案。');
+      }
+      return planSubmission({
+        problem: latest,
+        answer,
+        now,
+        startTime: latest.unlockedAt,
+        endTime: latest.deadlineAt,
+        forceRetry: input.forceRetry === true || latest.status === 'expired',
+      });
+    };
+
+    this.#submitting.add(key);
+    try {
+      const route = await this.#submitWithTokenRefresh(
+        environment,
+        problem,
+        prepare,
+      );
+      const current = session.getProblemContext(id, this.clock.now());
+      if (
+        current &&
+        sameUser() &&
+        source(current) === original &&
+        this.repository.getSession(lessonId) === session &&
+        this.#environments.get(lessonId) === environment &&
+        JSON.stringify(current.result) === previousResult
+      )
+        session.answerProblem(id, answer);
+      return {
+        problemId: id,
+        status: 'submitted',
+        route,
+        submittedAt: new Date(this.clock.now()).toISOString(),
+      };
+    } finally {
+      this.#submitting.delete(key);
+    }
   }
 
   async #submitWithTokenRefresh(
     environment: BrowserEnvironment,
     problem: ProblemContext,
-    answer: AnswerValue,
-    forceRetry: boolean,
+    prepare: () => SubmissionPlan,
     retried = false,
   ): Promise<'answer' | 'retry'> {
-    const plan = planSubmission({
-      problem,
-      answer,
-      now: this.clock.now(),
-      startTime: problem.unlockedAt,
-      endTime: problem.deadlineAt,
-      ...(forceRetry ? { forceRetry: true } : {}),
-    });
+    let plan = prepare();
     try {
-      await this.client.submit(environment, problem.lessonId, plan);
+      await this.client.submit(environment, problem.lessonId, () => {
+        plan = prepare();
+        return plan;
+      });
       return plan.route;
     } catch (error) {
-      if (retried || !this.#isTokenExpiredError(error)) {
+      // Only an explicit rejection can justify replaying a submission.
+      if (
+        retried ||
+        !(error instanceof YuketangApiError) ||
+        error.code !== 50004
+      ) {
         throw error;
       }
       try {
@@ -278,28 +412,65 @@ export class ActiveLessonService {
       }
       // Recalculate the plan with the current time after re-checkin,
       // in case the deadline was crossed during the checkin round-trip.
-      return this.#submitWithTokenRefresh(
-        environment,
-        problem,
-        answer,
-        forceRetry,
-        true,
-      );
+      return this.#submitWithTokenRefresh(environment, problem, prepare, true);
     }
-  }
-
-  #isTokenExpiredError(error: unknown): boolean {
-    if (error instanceof Error) {
-      return error.message.includes('code 50004');
-    }
-    return false;
   }
 
   getSimulation(): ClassroomSimulationState {
     return { ...this.#simulation };
   }
 
-  async runSimulation(
+  // Older callers may omit lessonId. Never let insertion order choose
+  // between a simulated problem and a real one with the same ID.
+  private assertSimulationTarget(
+    input: { problemId: string; lessonId?: string },
+    resolved: string,
+  ): void {
+    const simulated = this.repository
+      .getSession(simulationLessonId)
+      ?.problems.has(input.problemId);
+    if (!simulated && input.lessonId !== simulationLessonId) return;
+    const ambiguous =
+      input.lessonId === undefined
+        ? this.repository
+            .listLessons()
+            .some(
+              ({ id }) =>
+                id !== simulationLessonId &&
+                this.repository.getSession(id)?.problems.has(input.problemId),
+            )
+        : input.lessonId !== resolved;
+    if (ambiguous)
+      throw new YuketangError({
+        code: ErrorCode.Conflict,
+        message: '模拟题与课堂题目无法区分，请核对所属课堂。',
+      });
+  }
+
+  simulationRoundFor(input: {
+    problemId: string;
+    lessonId?: string;
+  }): number | undefined {
+    if (input.lessonId !== undefined && input.lessonId !== simulationLessonId)
+      return undefined;
+    const session = this.repository.getSession(simulationLessonId);
+    return session?.problems.has(input.problemId)
+      ? this.#simulationRound
+      : undefined;
+  }
+
+  runSimulation(
+    action: ClassroomSimulationAction,
+  ): Promise<ClassroomSimulationState> {
+    // A late notice or state update from an earlier action must not outlive reset.
+    const next = this.#simulationQueue.then(() =>
+      this.applySimulationAction(action),
+    );
+    this.#simulationQueue = next.catch(() => {});
+    return next;
+  }
+
+  private async applySimulationAction(
     action: ClassroomSimulationAction,
   ): Promise<ClassroomSimulationState> {
     if (action === 'reset') {
@@ -513,6 +684,10 @@ export class ActiveLessonService {
       occurredAt: this.clock.now(),
       presentation,
     });
+    if (isClassroomSimulationLesson(lessonId)) {
+      this.onPresentation(presentation);
+      return;
+    }
     await this.storage.putDocument({
       key: `${environment}:presentation:${presentation.id}`,
       kind: 'presentation',
@@ -768,15 +943,20 @@ export class ActiveLessonService {
   }
 
   private async resetSimulation(): Promise<void> {
-    for (const key of this.#noticeTimes.keys()) {
-      if (key.includes(simulationLessonId)) this.#noticeTimes.delete(key);
-    }
-    this.repository.upsertLesson({
+    this.#simulationRound++;
+    this.#simulationNoticeTimes.clear();
+    this.#pendingUnlocks.delete(simulationLessonId);
+    this.#pendingPublishes.delete(simulationLessonId);
+    const session = this.repository.upsertLesson({
       id: simulationLessonId,
       title: '本地课堂模拟',
       status: 'active',
     });
-    this.#environments.set(simulationLessonId, 'standard');
+    // Normal presentation refreshes intentionally preserve answers and timers.
+    session.presentations.clear();
+    session.slides.clear();
+    session.problems.clear();
+    session.problemStates.clear();
     await this.applyPresentation('standard', simulationLessonId, {
       id: 'simulation-presentation',
       lessonId: simulationLessonId,
@@ -837,15 +1017,26 @@ export class ActiveLessonService {
   }
 
   private emitNotice(notice: ClassroomNotice): void {
-    const previous = this.#noticeTimes.get(notice.dedupeKey);
+    const times = isClassroomSimulationLesson(notice.lessonId)
+      ? this.#simulationNoticeTimes
+      : this.#noticeTimes;
+    const previous = times.get(notice.dedupeKey);
     if (
       previous !== undefined &&
       notice.occurredAt - previous < noticeDedupeWindow
     ) {
       return;
     }
-    this.#noticeTimes.set(notice.dedupeKey, notice.occurredAt);
-    this.onNotice(notice);
+    times.set(notice.dedupeKey, notice.occurredAt);
+    // The renderer also deduplicates notices. Do not suppress a new round.
+    this.onNotice(
+      times === this.#simulationNoticeTimes
+        ? {
+            ...notice,
+            dedupeKey: `simulation:${this.#simulationRound}:${notice.dedupeKey}`,
+          }
+        : notice,
+    );
   }
 }
 

@@ -212,7 +212,7 @@ describe('M4 backend active client', () => {
     expect(socket.closed).toBe(true);
   });
 
-  it('retries submit after re-check-in when the server returns 50004', async () => {
+  async function connectForSubmission(...replies: ActiveHttpResponse[]) {
     const credentialsSource = new DynamicCredentialsSource(
       'initial-token',
       'session=abc',
@@ -253,12 +253,7 @@ describe('M4 backend active client', () => {
           ],
         },
       }),
-      response({ code: 50004 }),
-      response(
-        { data: { lessonToken: 'fresh-token' } },
-        { 'Set-Auth': 'refreshed-token' },
-      ),
-      response({ code: 0 }),
+      ...replies,
     ]);
     const socket = new FakeSocket();
     const activeClient = new YuketangActiveClient({
@@ -286,6 +281,48 @@ describe('M4 backend active client', () => {
       }),
     );
 
+    return { runtime, transport };
+  }
+
+  it.each([{ code: 500040 }, { code: 40001, msg: 'previous code 50004' }])(
+    'does not refresh or resend for a different error code $code',
+    async (body) => {
+      const { runtime, transport } = await connectForSubmission(response(body));
+      try {
+        await expect(
+          runtime.facade.submitAnswer({ problemId: '11', answer: 'B' }),
+        ).rejects.toThrow('code ' + body.code);
+        expect(transport.requests).toHaveLength(4);
+      } finally {
+        await runtime.stop();
+      }
+    },
+  );
+
+  it('does not replay an ambiguous transport failure mentioning code 50004', async () => {
+    const { runtime, transport } = await connectForSubmission();
+    const request = vi
+      .spyOn(transport, 'request')
+      .mockRejectedValueOnce(new Error('connection lost after code 50004'));
+    try {
+      await expect(
+        runtime.facade.submitAnswer({ problemId: '11', answer: 'B' }),
+      ).rejects.toThrow('connection lost');
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  it('retries submit after re-check-in when the server returns 50004', async () => {
+    const { runtime, transport } = await connectForSubmission(
+      response({ code: 50004 }),
+      response(
+        { data: { lessonToken: 'fresh-token' } },
+        { 'Set-Auth': 'refreshed-token' },
+      ),
+      response({ code: 0 }),
+    );
     const result = await runtime.facade.submitAnswer({
       problemId: '11',
       answer: 'B',

@@ -8,9 +8,14 @@ export function confirmsRetry(
     problemIds.length === 0
   )
     return false;
-  const body = response as { code?: unknown; data?: { success?: unknown } };
+  const body = response as {
+    code?: unknown;
+    success?: unknown;
+    data?: { success?: unknown };
+  };
   const success = body.data?.success;
-  if (body.code !== 0 || !Array.isArray(success)) return false;
+  if (body.code !== 0 || body.success === false || !Array.isArray(success))
+    return false;
   const ids = success
     .filter(
       (id) =>

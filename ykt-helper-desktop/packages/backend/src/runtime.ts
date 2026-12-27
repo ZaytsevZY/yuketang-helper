@@ -620,6 +620,8 @@ class BaselineFacade implements YuketangFacade {
   }
 
   async submitAnswer(input: AnswerInput): Promise<SubmissionResult> {
+    // A reset can reuse the same problem ID while settings or a proposal load.
+    const round = this.activeLessons?.simulationRoundFor(input);
     const settings = await this.storage.getSettings();
     if (
       input.confirmedBy === 'agent' &&
@@ -641,6 +643,12 @@ class BaselineFacade implements YuketangFacade {
           const proposal = input.proposalId
             ? await this.ai.getProposal(input.proposalId)
             : null;
+          if (round !== this.activeLessons!.simulationRoundFor(input)) {
+            throw new YuketangError({
+              code: ErrorCode.Conflict,
+              message: '模拟课堂已重置，请重新核对题目。',
+            });
+          }
           if (input.proposalId && !proposal) {
             throw new Error('关联的 AI 建议不存在。');
           }

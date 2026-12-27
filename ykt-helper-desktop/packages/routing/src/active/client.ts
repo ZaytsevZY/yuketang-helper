@@ -25,6 +25,7 @@ import {
   LessonWebSocketManager,
   type LessonSocketFactory,
 } from './lesson-websocket.js';
+import { confirmsRetry } from './submission-receipt.js';
 import { SessionManager } from './session-manager.js';
 import type {
   ActiveHttpRequest,
@@ -35,6 +36,15 @@ import type {
   CheckinResult,
   SessionCredentialSource,
 } from './types.js';
+
+export class YuketangApiError extends Error {
+  constructor(
+    readonly code: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
 
 export interface ActiveSubmissionPlan {
   route: 'answer' | 'retry';
@@ -265,19 +275,19 @@ export class YuketangActiveClient {
   async submit(
     environment: BrowserEnvironment,
     lessonId: string,
-    plan: ActiveSubmissionPlan,
+    submission: ActiveSubmissionPlan | (() => ActiveSubmissionPlan),
   ): Promise<unknown> {
     const adapter = hostAdapterFor(environment);
-    const response = await this.request(
-      environment,
-      {
-        method: 'POST',
-        url: plan.route === 'answer' ? adapter.answerUrl : adapter.retryUrl,
-        headers: {},
-        body: JSON.stringify(plan.payload),
-      },
-      lessonId,
-    );
+    const headers = await this.sessions.headers(environment, lessonId);
+    // Keep the route, payload and receipt check tied to one decision after
+    // loading credentials. Do not await anything else before dispatch.
+    const plan = typeof submission === 'function' ? submission() : submission;
+    const response = await this.send(environment, {
+      method: 'POST',
+      url: plan.route === 'answer' ? adapter.answerUrl : adapter.retryUrl,
+      headers,
+      body: JSON.stringify(plan.payload),
+    });
     const receipt = response.body as {
       code?: unknown;
       success?: unknown;
@@ -360,10 +370,17 @@ export class YuketangActiveClient {
     request: ActiveHttpRequest,
     lessonId?: string,
   ): Promise<ActiveHttpResponse> {
-    const response = await this.#transport.request({
+    return this.send(environment, {
       ...request,
       headers: await this.sessions.headers(environment, lessonId),
     });
+  }
+
+  private async send(
+    environment: BrowserEnvironment,
+    request: ActiveHttpRequest,
+  ): Promise<ActiveHttpResponse> {
+    const response = await this.#transport.request(request);
     await this.sessions.captureResponse(environment, response);
     assertSuccess(response, request);
     return response;
@@ -375,20 +392,7 @@ export class YuketangActiveClient {
 }
 
 function assertRetryAccepted(body: unknown, payload: unknown): void {
-  const expectedIds = retryProblemIds(payload);
-  const data =
-    typeof body === 'object' && body !== null
-      ? (body as Record<string, unknown>).data
-      : null;
-  const success =
-    typeof data === 'object' && data !== null
-      ? (data as Record<string, unknown>).success
-      : null;
-  const successIds = Array.isArray(success) ? success.map(String) : [];
-  if (
-    expectedIds.length === 0 ||
-    expectedIds.some((id) => !successIds.includes(id))
-  ) {
+  if (!confirmsRetry(body, retryProblemIds(payload))) {
     throw new Error('雨课堂服务端未确认补交成功。');
   }
 }
@@ -425,7 +429,8 @@ function assertSuccess(
       const explanation = message
         ? ` ${sanitizeText(message).slice(0, 500)}`
         : ' 服务器未提供错误说明。';
-      throw new Error(
+      throw new YuketangApiError(
+        code,
         `Yuketang request failed with code ${code}. [${request.method} ${endpoint}; HTTP ${response.status}]${explanation}`,
       );
     }

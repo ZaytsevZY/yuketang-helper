@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { BrowserLessonCollector } from './browser-lesson-collector.js';
+import { YuketangActiveClient } from './client.js';
 import { confirmsRetry } from './submission-receipt.js';
 
 describe('retry receipts', () => {
@@ -28,6 +29,40 @@ describe('retry receipts', () => {
       confirmsRetry({ code: 0, data: { success: ['13'] } }, ['13', '14']),
     ).toBe(false);
   });
+
+  it.each([
+    ['13', { data: { success: ['13'] } }],
+    ['13', { code: '50004', data: { success: ['13'] } }],
+    ['13', { code: 0, success: false, data: { success: ['13'] } }],
+    ['13', { code: 0, data: { success: [['13']] } }],
+    [
+      '9007199254740992',
+      { code: 0, data: { success: [Number.MAX_SAFE_INTEGER + 1] } },
+    ],
+  ] as const)(
+    'rejects ambiguous retry receipts for %s: %j',
+    async (problemId, body) => {
+      const client = new YuketangActiveClient({
+        credentials: {
+          load: async () => ({
+            cookieHeader: '',
+            bearerToken: null,
+            userId: null,
+          }),
+        },
+        transport: {
+          request: async () => ({ status: 200, headers: {}, body }),
+        },
+      });
+      await expect(
+        client.submit('standard', 'lesson', {
+          route: 'retry',
+          payload: { problems: [{ problemId }] },
+        }),
+      ).rejects.toThrow('未确认补交成功');
+      expect(confirmsRetry(body, [problemId])).toBe(false);
+    },
+  );
 
   it('does not let browser observation mark an unconfirmed retry as answered', async () => {
     const collector = new BrowserLessonCollector();

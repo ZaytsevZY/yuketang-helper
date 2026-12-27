@@ -40,6 +40,8 @@ import ClassroomSimulator from './ClassroomSimulator.vue';
 import ProblemPicker from './ProblemPicker.vue';
 import { enterActiveLessons } from '../auto-join';
 import { chooseClassroom } from '../classroom-selection';
+import ClassroomOverview from './ClassroomOverview.vue';
+import { displayStatus, remainingTime } from '../classroom-overview';
 import { renderSimpleMarkdown } from '../simple-markdown';
 
 type WorkspacePage =
@@ -522,12 +524,25 @@ const canSubmit = computed(
     (!mappingWarning.value || allowOcrMappingMismatch.value),
 );
 
+const pickerProblems = computed(() =>
+  problems.value.map((problem) => {
+    const status = displayStatus(problem, selectedLesson.value, collectionNow.value);
+    return status === problem.status ? problem : { ...problem, status };
+  }),
+);
+const selectedStatus = computed(() =>
+  selectedProblem.value
+    ? displayStatus(selectedProblem.value, selectedLesson.value, collectionNow.value)
+    : undefined,
+);
+
 const isRetrySubmission = computed(() => {
   const problem = selectedProblem.value;
   return Boolean(
     problem &&
     (problem.status === 'expired' ||
-      (problem.deadlineAt !== null && Date.now() >= problem.deadlineAt)),
+      (problem.deadlineAt !== null &&
+        collectionNow.value >= problem.deadlineAt)),
   );
 });
 
@@ -725,6 +740,11 @@ onMounted(async () => {
       if (entries.value.length > 500) entries.value.shift();
     }),
     window.yuketang.onClassroomNotice((notice) => {
+      if (notice.kind === 'lesson-finished') {
+        lessons.value = lessons.value.map((lesson) =>
+          lesson.id === notice.lessonId ? { ...lesson, status: 'ended' } : lesson,
+        );
+      }
       if (props.automationOwner !== false) void handleClassroomNotice(notice);
     }),
     window.yuketang.onLessonCollectionStatusChanged(receiveCollectionStatus),
@@ -973,6 +993,9 @@ async function loadLessonData() {
   const lessonId = selectedLessonId.value;
   const environment = props.environment;
   if (!lessonId) return;
+  // An answer retained across refreshes must belong to this classroom.
+  if (problems.value.some((item) => item.lessonId !== lessonId))
+    problems.value = problems.value.filter((item) => item.lessonId === lessonId);
   const version = ++lessonDataVersion;
   const previousCollectionStatus = collectionStatus.value;
   const [problemResult, presentationResult, collectionResult] =
@@ -1121,9 +1144,11 @@ async function validateAnswer(): Promise<void> {
 function openAiForProblem(): void {
   goToProblem('ai');
 }
-function goToProblem(page: 'ai' | 'problems'): void {
-  const problem = selectedProblem.value;
-  if (problem)
+function goToProblem(
+  page: 'ai' | 'problems',
+  problem = selectedProblem.value,
+): void {
+  if (problem && problem.lessonId === selectedLessonId.value)
     emit('selectPage', page, {
       kind: 'problem',
       environment: props.environment,
@@ -2610,6 +2635,16 @@ function clamp(value: number, min: number, max: number): number {
             </div>
           </dl>
 
+          <ClassroomOverview
+            v-if="selectedLesson"
+            :key="selectedLesson.id"
+            :lesson="selectedLesson"
+            :problems="problems"
+            :now="collectionNow"
+            :type-label="problemTypeLabel"
+            @select="goToProblem('problems', $event)"
+          />
+
           <div class="section-divider">
             <h3>课堂列表</h3>
             <span>{{ lessons.length }} 个</span>
@@ -2691,7 +2726,7 @@ function clamp(value: number, min: number, max: number): number {
             <span>当前题目</span>
             <ProblemPicker
               v-model="selectedProblemId"
-              :problems="problems"
+              :problems="pickerProblems"
               :presentations="presentations"
             />
           </div>
@@ -2700,8 +2735,11 @@ function clamp(value: number, min: number, max: number): number {
             <div class="problem-context">
               <div class="context-meta">
                 <span>{{ problemTypeLabel(selectedProblem.type) }}</span>
-                <span :class="`status-${selectedProblem.status}`">
-                  {{ problemStatus(selectedProblem.status) }}
+                <span v-if="selectedStatus" :class="`status-${selectedStatus}`">
+                  {{ problemStatus(selectedStatus) }}
+                  <template v-if="selectedStatus === 'available' && selectedProblem.deadlineAt !== null">
+                    · 剩余 {{ remainingTime(selectedProblem.deadlineAt, collectionNow) }}
+                  </template>
                 </span>
                 <span>ID {{ selectedProblem.id }}</span>
               </div>
@@ -2882,7 +2920,7 @@ function clamp(value: number, min: number, max: number): number {
             }}</span>
             <ProblemPicker
               v-model="selectedProblemId"
-              :problems="problems"
+              :problems="pickerProblems"
               :presentations="presentations"
             />
           </div>

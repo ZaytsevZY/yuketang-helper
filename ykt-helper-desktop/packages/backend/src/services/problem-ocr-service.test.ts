@@ -100,6 +100,42 @@ describe('automatic problem OCR', () => {
     f.service.stop();
   });
 
+  it.each([true, false])(
+    'keeps the replacement page when an older recipe lookup finishes (configured=%s)',
+    async (configured) => {
+      const f = fixture();
+      const recipe = await f.deps.recipe();
+      const pending = Promise.withResolvers<OcrRecipe | null>();
+      vi.spyOn(f.deps, 'recipe').mockReturnValueOnce(pending.promise);
+      const older = f.service.text(f.problem);
+      f.presentation.slides[0]!.imageUrl += '&page=2';
+      const current = await f.service.text(f.problem);
+      pending.resolve(configured ? recipe : null);
+      expect(await older).toBeNull();
+      expect(f.recognize).toHaveBeenCalledOnce();
+      expect(f.service.peek(f.problem)?.text).toBe(current);
+      f.service.stop();
+    },
+  );
+
+  it('skips a removed image and uses a renewed signature after recipe lookup', async () => {
+    const f = fixture();
+    const slide = f.presentation.slides[0]!;
+    const initial = slide.imageUrl!;
+    const removed = f.service.text(f.problem);
+    slide.imageUrl = null;
+    expect(await removed).toBeNull();
+    expect(f.recognize).not.toHaveBeenCalled();
+
+    slide.imageUrl = initial;
+    const renewed = f.service.text(f.problem);
+    slide.imageUrl = initial.replace('first', 'renewed');
+    expect(await renewed).toContain('图片题干');
+    expect(f.recognize).toHaveBeenCalledOnce();
+    expect(f.recognize.mock.calls[0]?.at(0)).toBe(slide.imageUrl);
+    f.service.stop();
+  });
+
   it('deduplicates repeated collection and analysis and reuses persistent cache across signed URL renewal and restart', async () => {
     const f = fixture();
     await f.service.enqueuePresentation(f.presentation);

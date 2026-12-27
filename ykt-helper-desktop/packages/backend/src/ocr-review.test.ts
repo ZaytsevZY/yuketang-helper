@@ -178,6 +178,63 @@ it('uses only the reviewed text for analysis, including retries, then restores t
   expect(complete).toHaveBeenCalledTimes(2);
 });
 
+it('keeps a review across signature renewal but drops it for a different image', async () => {
+  const { facade, session, problem, save } = await setup();
+  const src = 'https://example.test/slide?';
+  const slide = {
+    id: problem.slideId,
+    index: 0,
+    title: '',
+    imageUrl: src + 'e=1&X-Amz-Signature=first&X-Amz-Date=1',
+    problem,
+  };
+  session.upsertPresentation({
+    id: problem.presentationId,
+    lessonId: problem.lessonId,
+    title: '',
+    width: null,
+    height: null,
+    slides: [slide],
+  });
+  const get = () => facade.getProblem(problem.id);
+  const reviewed = await save(await get());
+  slide.imageUrl = src + 'e=1&X-Amz-Signature=next&X-Amz-Date=2';
+  expect((await get()).ocrRevision).toBe(reviewed.ocrRevision);
+  slide.imageUrl = src + 'e=2';
+  expect((await get()).ocr?.corrected).toBeFalsy();
+  const next = await save(await get());
+  slide.imageUrl = src + 'e=3';
+  expect((await get()).ocrRevision).not.toBe(next.ocrRevision);
+  expect((await get()).ocr?.corrected).toBeFalsy();
+});
+
+it('rereads the slide after checking the owner of a reviewed problem', async () => {
+  const { facade, session, problem, save, peek } = await setup();
+  const slide = {
+    id: problem.slideId,
+    index: 0,
+    title: '',
+    imageUrl: 'first',
+    problem,
+  };
+  session.upsertPresentation({
+    id: problem.presentationId,
+    lessonId: problem.lessonId,
+    title: '',
+    width: null,
+    height: null,
+    slides: [slide],
+  });
+  const edited = await save(await facade.getProblem(problem.id));
+  const pending = facade.getProblem(problem.id);
+  slide.imageUrl = 'replacement';
+  peek.mockReturnValue(undefined);
+  const current = await pending;
+  expect(current.ocr).toBeUndefined();
+  expect(current.ocrRevision).not.toBe(edited.ocrRevision);
+  expect(current).toEqual((await facade.listProblems(problem.lessonId))[0]);
+});
+
 it('rejects a legacy suggestion without a revision after a save or restore', async () => {
   const { facade, save, submit } = await setup();
   await runtime.dataStore.putDocument({

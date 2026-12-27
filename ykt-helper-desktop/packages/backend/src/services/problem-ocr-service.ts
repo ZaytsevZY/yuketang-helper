@@ -198,6 +198,10 @@ export class ProblemOcrService {
     if (!imageUrl) return null;
     const recipe = await this.deps.recipe();
     if (!this.#running) return null;
+    // The same slide can be replaced while the profile is loading.
+    const currentUrl = this.deps.image(problem);
+    if (!currentUrl || stableImage(currentUrl) !== stableImage(imageUrl))
+      return null;
     const fingerprint = this.fingerprint(problem);
     if (!recipe || recipe === 'unsupported') {
       const view: ProblemOcr = {
@@ -252,6 +256,9 @@ export class ProblemOcrService {
       task.imageUrl = imageUrl; // Refresh expiring signed image links before download.
     }
     this.#bindings.set(problem.id, { key, fingerprint, task });
+    // A signature can also rotate during the lookup, even for a new task.
+    if (currentUrl !== imageUrl && task.view.status === 'queued')
+      task.imageUrl = currentUrl;
     if (priority) task.requested = true;
     if (priority && task.view.status === 'queued') {
       const index = this.#queue.indexOf(task);
@@ -393,8 +400,18 @@ export class ProblemOcrService {
 function stableImage(value: string): string {
   try {
     const url = new URL(value);
-    for (const key of [...url.searchParams.keys()]) {
-      if (/^(token|e|expires|signature|authorization)$/i.test(key))
+    const keys = [...url.searchParams.keys()];
+    const signed = keys.some((k) =>
+      /^(token|signature|authorization)$/i.test(k),
+    );
+    // x-oss-process and ordinary query parameters may change the actual image.
+    for (const key of keys) {
+      if (
+        (signed && /^e$/i.test(key)) ||
+        /^(?:expires|signature|token|authorization|auth_key|ossaccesskeyid|x-(?:oss|amz)-(?:algorithm|date|credential|expires|signature|signature-version|signedheaders|additional-headers|security-token))$/i.test(
+          key,
+        )
+      )
         url.searchParams.delete(key);
     }
     return url.toString();

@@ -586,8 +586,13 @@ class BaselineFacade implements YuketangFacade {
   }
 
   private async withOcr(problem: ProblemContext): Promise<ProblemContext> {
-    if (this.problemOcr.reviews.wasEdited(problem))
+    if (this.problemOcr.reviews.wasEdited(problem)) {
       await this.activeLessons?.refreshReviewOwner(problem.lessonId);
+      problem = this.reviewProblem({
+        lessonId: problem.lessonId,
+        problemId: problem.id,
+      });
+    }
     return this.problemOcr.review(problem);
   }
 

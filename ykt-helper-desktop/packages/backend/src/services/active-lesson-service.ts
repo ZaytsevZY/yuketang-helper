@@ -2,7 +2,6 @@ import {
   ErrorCode,
   YuketangError,
   type AnswerInput,
-  type AnswerValue,
   type BrowserEnvironment,
   type ClassroomNotice,
   type ClassroomSimulationAction,
@@ -29,7 +28,11 @@ import {
   systemClock,
   type Clock,
 } from '../workflows/lesson-state-machine.js';
-import { AnswerService, planSubmission } from './answer-service.js';
+import {
+  AnswerService,
+  planSubmission,
+  type SubmissionPlan,
+} from './answer-service.js';
 import { ProblemService } from './problem-service.js';
 import { getRealtimeEvent, findEntity, firstText } from './classroom-events.js';
 
@@ -52,6 +55,7 @@ export class ActiveLessonService {
     Map<string, Record<string, unknown>>
   >();
   readonly #pendingPublishes = new Map<string, Record<string, unknown>[]>();
+  readonly #submitting = new Set<string>();
   readonly #connectedLessons = new Map<BrowserEnvironment, string>();
   #simulation: ClassroomSimulationState = {
     lessonId: simulationLessonId,
@@ -70,7 +74,9 @@ export class ActiveLessonService {
     private readonly onPresentation: (
       presentation: Presentation,
     ) => void = () => {},
-    getOcr?: (problem: ProblemContext) => ProblemOcr | undefined,
+    private readonly getOcr?: (
+      problem: ProblemContext,
+    ) => ProblemOcr | undefined,
   ) {
     this.#problems = new ProblemService(
       repository,
@@ -209,40 +215,122 @@ export class ActiveLessonService {
         message: 'Lesson is not connected.',
       });
     }
-    const route = await this.#submitWithTokenRefresh(
-      environment,
-      problem,
-      validation.normalizedAnswer,
-      input.forceRetry ?? false,
-    );
-    this.repository
-      .getSession(problem.lessonId)
-      ?.answerProblem(problem.id, validation.normalizedAnswer);
-    return {
-      problemId: problem.id,
-      status: 'submitted',
-      route,
-      submittedAt: new Date(this.clock.now()).toISOString(),
+    const { lessonId, id } = problem;
+    const session = this.repository.getSession(lessonId);
+    if (!session) throw new Error('课堂已切换，请刷新后重试。');
+    const key = JSON.stringify([lessonId, id]);
+    if (this.#submitting.has(key))
+      throw new Error('该题正在提交，请等待结果。');
+
+    const answer = validation.normalizedAnswer;
+    const userId = this.client.sessions.userId(environment);
+    const sameUser = () =>
+      userId === null || this.client.sessions.userId(environment) === userId;
+    const connected = this.#connectedLessons.get(environment);
+    const ended = session.lesson.status === 'ended';
+    // Only timing may change without invalidating the user's current answer.
+    const source = (p: ProblemContext) => {
+      const deck = session.presentations.get(p.presentationId);
+      const page = deck?.slides.find((slide) => slide.id === p.slideId);
+      return JSON.stringify([
+        p.lessonId,
+        p.presentationId,
+        p.slideId,
+        p.type,
+        p.prompt,
+        p.options,
+        p.blanks,
+        p.optionMappingIssue,
+        !!deck,
+        !!page,
+        page?.problem?.id,
+        page?.imageUrl,
+      ]);
     };
+    const original = source(problem);
+    const previousResult = JSON.stringify(problem.result);
+    const recognizedSource = (ocr?: ProblemOcr) =>
+      ocr?.status === 'ready'
+        ? JSON.stringify([ocr.text, ocr.prompt, ocr.options])
+        : undefined;
+    const recognized = recognizedSource(problem.ocr);
+    const prepare = () => {
+      if (
+        !sameUser() ||
+        this.repository.getSession(lessonId) !== session ||
+        this.#environments.get(lessonId) !== environment ||
+        this.#connectedLessons.get(environment) !== connected ||
+        (!ended && session.lesson.status === 'ended')
+      )
+        throw new Error('课堂已结束、已切换或账号已变化，请刷新后核对。');
+      const now = this.clock.now();
+      const latest = session.getProblemContext(id, now);
+      if (!latest || source(latest) !== original)
+        throw new Error('题面已变化，请重新核对答案。');
+      if (
+        JSON.stringify(latest.result) !== previousResult ||
+        (latest.status === 'answered' && problem.status !== 'answered') ||
+        (latest.status === 'locked' && problem.status !== 'locked')
+      )
+        throw new Error('题目作答状态已变化，请刷新后核对。');
+      // OCR can finish during credential loading and invalidate a managed answer.
+      if (input.confirmedBy === 'agent') {
+        const ocr = this.getOcr?.(latest) ?? latest.ocr;
+        if (ocr?.status === 'ready' && ocr.optionMappingIssue)
+          throw new Error(ocr.optionMappingIssue);
+        if (recognized !== undefined && recognizedSource(ocr) !== recognized)
+          throw new Error('OCR 题面已变化，请重新核对答案。');
+      }
+      return planSubmission({
+        problem: latest,
+        answer,
+        now,
+        startTime: latest.unlockedAt,
+        endTime: latest.deadlineAt,
+        forceRetry: input.forceRetry === true || latest.status === 'expired',
+      });
+    };
+
+    this.#submitting.add(key);
+    try {
+      const route = await this.#submitWithTokenRefresh(
+        environment,
+        problem,
+        prepare,
+      );
+      const current = session.getProblemContext(id, this.clock.now());
+      if (
+        current &&
+        sameUser() &&
+        source(current) === original &&
+        this.repository.getSession(lessonId) === session &&
+        this.#environments.get(lessonId) === environment &&
+        JSON.stringify(current.result) === previousResult
+      )
+        session.answerProblem(id, answer);
+      return {
+        problemId: id,
+        status: 'submitted',
+        route,
+        submittedAt: new Date(this.clock.now()).toISOString(),
+      };
+    } finally {
+      this.#submitting.delete(key);
+    }
   }
 
   async #submitWithTokenRefresh(
     environment: BrowserEnvironment,
     problem: ProblemContext,
-    answer: AnswerValue,
-    forceRetry: boolean,
+    prepare: () => SubmissionPlan,
     retried = false,
   ): Promise<'answer' | 'retry'> {
-    const plan = planSubmission({
-      problem,
-      answer,
-      now: this.clock.now(),
-      startTime: problem.unlockedAt,
-      endTime: problem.deadlineAt,
-      ...(forceRetry ? { forceRetry: true } : {}),
-    });
+    let plan = prepare();
     try {
-      await this.client.submit(environment, problem.lessonId, plan);
+      await this.client.submit(environment, problem.lessonId, () => {
+        plan = prepare();
+        return plan;
+      });
       return plan.route;
     } catch (error) {
       // Only an explicit rejection can justify replaying a submission.
@@ -284,13 +372,7 @@ export class ActiveLessonService {
       }
       // Recalculate the plan with the current time after re-checkin,
       // in case the deadline was crossed during the checkin round-trip.
-      return this.#submitWithTokenRefresh(
-        environment,
-        problem,
-        answer,
-        forceRetry,
-        true,
-      );
+      return this.#submitWithTokenRefresh(environment, problem, prepare, true);
     }
   }
 

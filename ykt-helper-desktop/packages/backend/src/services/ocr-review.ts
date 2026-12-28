@@ -8,6 +8,7 @@ import {
 
 type Review = {
   source: string;
+  contentSource?: string;
   revision: string;
   correction: ProblemOcr | null;
 };
@@ -23,7 +24,8 @@ export class OcrReviews {
 
   beginSubmission(problem: ProblemContext) {
     const key = JSON.stringify([problem.lessonId, problem.id]);
-    if (this.#submitting.has(key)) throw new Error('该题正在提交，请等待结果。');
+    if (this.#submitting.has(key))
+      throw new Error('该题正在提交，请等待结果。');
     this.#submitting.add(key);
     return () => this.#submitting.delete(key);
   }
@@ -33,26 +35,52 @@ export class OcrReviews {
     image: string,
     ownerScope: string | undefined,
     edit?: EditProblemOcrInput,
+    imageDigest?: string,
   ): ProblemContext {
     const key = JSON.stringify([problem.lessonId, problem.id]);
-    const source = createHash('sha256')
-      .update(
-        JSON.stringify([
-          ownerScope,
-          key,
-          problem.presentationId,
-          problem.slideId,
-          image,
-          problem.type,
-          problem.prompt,
-          problem.options,
-          problem.blanks,
-          problem.optionMappingIssue,
-        ]),
-      )
-      .digest('hex');
+    const sourceFor = (identity: string) =>
+      createHash('sha256')
+        .update(
+          JSON.stringify([
+            ownerScope,
+            key,
+            problem.presentationId,
+            problem.slideId,
+            identity,
+            problem.type,
+            problem.prompt,
+            problem.options,
+            problem.blanks,
+            problem.optionMappingIssue,
+          ]),
+        )
+        .digest('hex');
+    const source = sourceFor(image);
+    // Only verified bytes can bridge URLs. Keep all other source checks,
+    // including account, lesson, slide and the original option order.
+    const contentSource = imageDigest && sourceFor('sha256:' + imageDigest);
     let saved = this.#edits.get(key);
-    if (saved?.source !== source) saved = undefined;
+    if (saved?.source === source && contentSource) {
+      if (saved.contentSource && saved.contentSource !== contentSource) {
+        // The same address served a different image. Keep a revision marker
+        // so an unavailable OCR task cannot bring the old correction back.
+        saved = {
+          source,
+          contentSource,
+          revision: randomUUID(),
+          correction: null,
+        };
+        this.#edits.set(key, saved);
+      } else {
+        // The correction may have been saved before recognition finished.
+        saved.contentSource = contentSource;
+      }
+    }
+    if (
+      saved?.source !== source &&
+      (!contentSource || saved?.contentSource !== contentSource)
+    )
+      saved = undefined;
     if (edit) {
       if (this.#submitting.has(key))
         throw new Error('该题正在提交，请等待结果后再修订。');
@@ -60,6 +88,7 @@ export class OcrReviews {
         throw new Error('题面已变化，请刷新后重新核对。');
       saved = {
         source,
+        ...(contentSource ? { contentSource } : {}),
         revision: randomUUID(),
         correction:
           edit.correction === null

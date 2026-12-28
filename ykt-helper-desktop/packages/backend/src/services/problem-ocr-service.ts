@@ -10,6 +10,9 @@ import type {
 } from '@ykt/contracts';
 import type { AppDataStore } from '@ykt/storage';
 import { OcrReviews } from './ocr-review.js';
+import { OcrContentCache, usableOcr } from './ocr-content-cache.js';
+
+export { usableOcr };
 
 export interface OcrRecipe {
   profileId: string;
@@ -21,6 +24,7 @@ interface Task {
   expiresAt?: number;
   key: string;
   imageUrl: string;
+  imageDigest?: string;
   recipe: OcrRecipe;
   view: ProblemOcr;
   promise: Promise<string | null>;
@@ -46,12 +50,6 @@ interface Dependencies {
   prepareImage?(url: string, signal: AbortSignal): Promise<string>;
 }
 
-export function usableOcr(text: string) {
-  return /[\p{L}\p{N}]/u.test(
-    text.replace(/无法辨认|无法识别|未识别到文字/gu, ''),
-  );
-}
-
 export class ProblemOcrService {
   readonly reviews = new OcrReviews();
   readonly #tasks = new Map<string, Task>();
@@ -60,7 +58,10 @@ export class ProblemOcrService {
   readonly #controllers = new Set<AbortController>();
   #running = true;
   #active = 0;
-  constructor(private readonly deps: Dependencies) {}
+  readonly #content: OcrContentCache;
+  constructor(private readonly deps: Dependencies) {
+    this.#content = new OcrContentCache(deps.storage);
+  }
 
   async enqueuePresentation(
     presentation: Presentation,
@@ -96,6 +97,9 @@ export class ProblemOcrService {
       stableImage(this.deps.image(problem) ?? ''),
       this.deps.ownerScope?.(problem.lessonId),
       edit,
+      ocr?.status === 'ready'
+        ? this.#bindings.get(problem.id)?.task.imageDigest
+        : undefined,
     );
   }
 
@@ -301,7 +305,12 @@ export class ProblemOcrService {
       if (cached && expiresAt > Date.now()) {
         const value = cached.value as Partial<
           Pick<OcrRecipe, 'model' | 'profileId'>
-        > & { text?: unknown };
+        > & { text?: unknown; imageDigest?: unknown };
+        if (
+          typeof value?.imageDigest === 'string' &&
+          /^[a-f0-9]{64}$/.test(value.imageDigest)
+        )
+          task.imageDigest = value.imageDigest;
         if (
           value?.model === task.recipe.model &&
           value.profileId === task.recipe.profileId &&
@@ -315,6 +324,12 @@ export class ProblemOcrService {
           ? await this.deps.prepareImage(task.imageUrl, signal)
           : task.imageUrl;
         if (signal.aborted || !this.#running) throw new Error('OCR 已停止。');
+        const hit = await this.#content.lookup(image, task);
+        signal.throwIfAborted();
+        if (hit?.text) {
+          await this.#content.save(task, hit.text, hit.expiresAt);
+          return this.complete(task, hit.text, hit.expiresAt);
+        }
         // The user may have disabled background OCR while this task was queued.
         if (
           this.deps.autoEnabled &&
@@ -340,26 +355,9 @@ export class ProblemOcrService {
         if (!usableOcr(text)) throw new Error('OCR 没有识别到文字。');
         if (!this.#running || signal.aborted) throw new Error('OCR 已停止。');
         expiresAt = Date.now() + 7 * 86400_000;
-        await this.deps.storage.putDocument({
-          key: task.key,
-          kind: 'courseware',
-          value: { text, profileId: result.profileId, model: result.model },
-          updatedAt: new Date().toISOString(),
-          expiresAt: new Date(expiresAt).toISOString(),
-        });
+        await this.#content.save(task, text, expiresAt, hit?.key);
       }
-      if (!this.#running) {
-        task.resolve(null);
-        return;
-      }
-      task.expiresAt = expiresAt;
-      task.view = {
-        status: 'ready',
-        text,
-        message: '已自动识别，AI 分析使用此题干及选项文字。',
-      };
-      task.resolve(text);
-      await this.log('info', '题目页自动 OCR 完成。', task);
+      await this.complete(task, text, expiresAt);
     } catch (error) {
       task.view = {
         status: 'failed',
@@ -371,6 +369,21 @@ export class ProblemOcrService {
     } finally {
       this.#controllers.delete(controller);
     }
+  }
+
+  private async complete(task: Task, text: string, expiresAt: number) {
+    if (!this.#running) {
+      task.resolve(null);
+      return;
+    }
+    task.expiresAt = expiresAt;
+    task.view = {
+      status: 'ready',
+      text,
+      message: '已自动识别，AI 分析使用此题干及选项文字。',
+    };
+    task.resolve(text);
+    await this.log('info', '题目页自动 OCR 完成。', task);
   }
 
   private async log(

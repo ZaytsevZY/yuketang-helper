@@ -100,6 +100,42 @@ describe('automatic problem OCR', () => {
     f.service.stop();
   });
 
+  it.each([true, false])(
+    'keeps the replacement page when an older recipe lookup finishes (configured=%s)',
+    async (configured) => {
+      const f = fixture();
+      const recipe = await f.deps.recipe();
+      const pending = Promise.withResolvers<OcrRecipe | null>();
+      vi.spyOn(f.deps, 'recipe').mockReturnValueOnce(pending.promise);
+      const older = f.service.text(f.problem);
+      f.presentation.slides[0]!.imageUrl += '&page=2';
+      const current = await f.service.text(f.problem);
+      pending.resolve(configured ? recipe : null);
+      expect(await older).toBeNull();
+      expect(f.recognize).toHaveBeenCalledOnce();
+      expect(f.service.peek(f.problem)?.text).toBe(current);
+      f.service.stop();
+    },
+  );
+
+  it('skips a removed image and uses a renewed signature after recipe lookup', async () => {
+    const f = fixture();
+    const slide = f.presentation.slides[0]!;
+    const initial = slide.imageUrl!;
+    const removed = f.service.text(f.problem);
+    slide.imageUrl = null;
+    expect(await removed).toBeNull();
+    expect(f.recognize).not.toHaveBeenCalled();
+
+    slide.imageUrl = initial;
+    const renewed = f.service.text(f.problem);
+    slide.imageUrl = initial.replace('first', 'renewed');
+    expect(await renewed).toContain('图片题干');
+    expect(f.recognize).toHaveBeenCalledOnce();
+    expect(f.recognize.mock.calls[0]?.at(0)).toBe(slide.imageUrl);
+    f.service.stop();
+  });
+
   it('deduplicates repeated collection and analysis and reuses persistent cache across signed URL renewal and restart', async () => {
     const f = fixture();
     await f.service.enqueuePresentation(f.presentation);
@@ -265,5 +301,183 @@ describe('automatic problem OCR', () => {
     expect(await selected).toBe('priority');
     service.stop();
     f.service.stop();
+  });
+});
+
+describe('OCR reuse by prepared image content', () => {
+  const image = 'data:image/png;base64,aW1hZ2U=';
+  it('reuses identical bytes after a URL change and restart without extending expiry', async () => {
+    const f = fixture();
+    const prepareImage = vi.fn(async () => image);
+    const slide = f.presentation.slides[0]!;
+    const open = () => new ProblemOcrService({ ...f.deps, prepareImage });
+    let service = open();
+    const start = Date.now();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(start);
+    try {
+      const text = await service.text(f.problem);
+      expect(text).toContain('图片题干');
+      service.stop();
+      service = open();
+      now.mockReturnValue(start + 6 * 86400_000);
+      slide.imageUrl = 'https://second.invalid/other.jpg';
+      prepareImage.mockResolvedValueOnce(image.replace('png', 'jpeg'));
+      expect(await service.text(f.problem)).toBe(text);
+      expect(f.recognize).toHaveBeenCalledOnce();
+      expect(prepareImage).toHaveBeenCalledTimes(2);
+      service.stop();
+      service = open();
+      expect(await service.text(f.problem)).toBe(text);
+      expect(prepareImage).toHaveBeenCalledTimes(2);
+      now.mockReturnValue(start + 7 * 86400_000);
+      expect(service.peek(f.problem)).toBeUndefined();
+      expect(await service.text(f.problem)).toBe(text);
+      expect(f.recognize).toHaveBeenCalledTimes(2);
+      expect(prepareImage).toHaveBeenCalledTimes(3);
+    } finally {
+      now.mockRestore();
+      service.stop();
+    }
+  });
+
+  it.each([true, false])(
+    'keeps edits only after verifying identical bytes, question and owner (early edit=%s)',
+    async (early) => {
+      const f = fixture();
+      let owner = 'owner';
+      const prepareImage = vi.fn(async () => image);
+      const service = new ProblemOcrService({
+        ...f.deps,
+        prepareImage,
+        ownerScope: () => owner,
+      });
+      const slide = f.presentation.slides[0]!;
+      const p = f.problem;
+      if (!early) await service.text(p);
+      const edit = service.review(p, {
+        lessonId: p.lessonId,
+        problemId: p.id,
+        revision: service.review(p).ocrRevision!,
+        correction: {
+          prompt: 'corrected',
+          options: [
+            { key: 'A', text: 'first' },
+            { key: 'B', text: 'second' },
+          ],
+        },
+      });
+      if (early) {
+        await service.text(p);
+        expect(service.review(p).ocr?.corrected).toBe(true);
+      }
+      slide.imageUrl = 'https://second.invalid/identical.png';
+      expect(service.review(p).ocr?.corrected).toBeFalsy();
+      await service.text(p);
+      expect(service.review(p).ocrRevision).toBe(edit.ocrRevision);
+      expect(service.review(p).ocr?.prompt).toBe('corrected');
+      owner = 'changed';
+      expect(service.review(p).ocr?.corrected).toBeFalsy();
+      owner = 'owner';
+      expect(
+        service.review({ ...p, prompt: 'new' }).ocr?.corrected,
+      ).toBeFalsy();
+      slide.imageUrl = 'https://third.invalid/changed.png';
+      prepareImage.mockResolvedValueOnce('data:image/png;base64,Y2hhbmdlZA==');
+      await service.text(p);
+      expect(service.review(p).ocr?.corrected).toBeFalsy();
+      expect(f.recognize).toHaveBeenCalledTimes(2);
+      service.stop();
+    },
+  );
+
+  it('does not revive a correction after the same address serves new bytes', async () => {
+    const f = fixture();
+    const prepareImage = vi.fn(async () => image);
+    const service = new ProblemOcrService({ ...f.deps, prepareImage });
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+    const p = { ...f.problem, options: [] };
+    try {
+      await service.text(p);
+      service.review(p, {
+        lessonId: p.lessonId,
+        problemId: p.id,
+        revision: service.review(p).ocrRevision!,
+        correction: {
+          prompt: 'old',
+          options: [
+            { key: 'A', text: 'first' },
+            { key: 'B', text: 'second' },
+          ],
+        },
+      });
+      now.mockReturnValue(Date.now() + 7 * 86400_000);
+      prepareImage.mockResolvedValueOnce('data:image/png;base64,Y2hhbmdlZA==');
+      await service.text(p);
+      expect(service.review(p).ocr?.corrected).toBeFalsy();
+      now.mockReturnValue(Date.now() + 7 * 86400_000);
+      expect(service.review(p).ocr?.corrected).toBeFalsy();
+    } finally {
+      now.mockRestore();
+      service.stop();
+    }
+  });
+
+  it('shares one recognition for simultaneous downloads and rejects stale bindings', async () => {
+    const f = fixture();
+    const service = new ProblemOcrService({
+      ...f.deps,
+      prepareImage: async () => image,
+    });
+    const gate =
+      Promise.withResolvers<Awaited<ReturnType<typeof f.recognize>>>();
+    f.recognize.mockReturnValueOnce(gate.promise);
+    const old = service.text(f.problem);
+    await vi.waitFor(() => expect(f.recognize).toHaveBeenCalledOnce());
+    f.presentation.slides[0]!.imageUrl = 'https://second.invalid/new.png';
+    const current = service.text(f.problem);
+    gate.resolve({ text: 'verified', profileId: 'profile', model: 'ocr' });
+    expect(await old).toBeNull();
+    expect(await current).toBe('verified');
+    expect(f.recognize).toHaveBeenCalledOnce();
+    service.stop();
+  });
+
+  it('separates changed bytes and profiles and never persists failed recognition', async () => {
+    const f = fixture();
+    const slide = f.presentation.slides[0]!;
+    const prepareImage = vi.fn(async () => image);
+    const service = new ProblemOcrService({ ...f.deps, prepareImage });
+    f.recognize.mockRejectedValueOnce(new Error('temporary failure'));
+    expect(await service.text(f.problem)).toBeNull();
+    slide.imageUrl = 'https://second.invalid/retry.png';
+    expect(await service.text(f.problem)).toContain('图片题干');
+    slide.imageUrl = 'https://third.invalid/different.png';
+    prepareImage.mockResolvedValueOnce('data:image/png;base64,Y2hhbmdlZA==');
+    expect(await service.text(f.problem)).toContain('图片题干');
+    f.setRecipe({
+      profileId: 'profile',
+      model: 'ocr',
+      identity: 'other-provider',
+    });
+    expect(await service.text(f.problem)).toContain('图片题干');
+    expect(f.recognize).toHaveBeenCalledTimes(4);
+    service.stop();
+  });
+
+  it.each([
+    'https://same.invalid/',
+    'data:image/png;base64,',
+    'data:image/png;base64,!?',
+  ])('does not share unavailable image bytes (%s)', async (prepared) => {
+    const f = fixture();
+    const service = new ProblemOcrService({
+      ...f.deps,
+      prepareImage: async () => prepared,
+    });
+    await service.text(f.problem);
+    f.presentation.slides[0]!.imageUrl = 'https://second.invalid/new.png';
+    await service.text(f.problem);
+    expect(f.recognize).toHaveBeenCalledTimes(2);
+    service.stop();
   });
 });

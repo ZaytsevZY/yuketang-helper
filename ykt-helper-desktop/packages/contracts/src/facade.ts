@@ -6,6 +6,7 @@ import type {
 } from './course-progress.js';
 import type {
   AnswerInput,
+  EditProblemOcrInput,
   Lesson,
   Presentation,
   ProblemContext,
@@ -54,6 +55,7 @@ export interface YuketangFacade {
     input: GenerateAnswerProposalInput,
   ): Promise<AnswerProposal>;
   recognizeSlide(input: RecognizeSlideInput): Promise<GeneratedTextResult>;
+  editProblemOcr(input: EditProblemOcrInput): Promise<ProblemContext>;
   translateText(input: TranslateTextInput): Promise<GeneratedTextResult>;
   getUser(environment: BrowserEnvironment): Promise<UserProfile | null>;
   refreshUser(environment: BrowserEnvironment): Promise<UserProfile>;

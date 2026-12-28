@@ -12,6 +12,7 @@ import {
   type AnswerProposal,
   type AppLogEntry,
   type AppSettings,
+  type EditProblemOcrInput,
   type BrowserEnvironment,
   type ClassroomNotice,
   type ClassroomSimulationAction,
@@ -568,9 +569,12 @@ class BaselineFacade implements YuketangFacade {
   }
 
   async listProblems(lessonId: string): Promise<readonly ProblemContext[]> {
-    return this.problems
-      .listProblems(lessonId)
-      .map((problem) => this.withOcr(problem));
+    let problems = this.problems.listProblems(lessonId);
+    if (problems.some((p) => this.problemOcr.reviews.wasEdited(p))) {
+      await this.activeLessons?.refreshReviewOwner(lessonId);
+      problems = this.problems.listProblems(lessonId);
+    }
+    return problems.map((problem) => this.problemOcr.review(problem));
   }
 
   watchLesson(id: string): AsyncIterable<LessonEvent> {
@@ -581,9 +585,42 @@ class BaselineFacade implements YuketangFacade {
     return this.withOcr(this.problems.getProblem(id));
   }
 
-  private withOcr(problem: ProblemContext): ProblemContext {
-    const ocr = this.problemOcr.peek(problem);
-    return ocr ? { ...problem, ocr } : problem;
+  private async withOcr(problem: ProblemContext): Promise<ProblemContext> {
+    if (this.problemOcr.reviews.wasEdited(problem)) {
+      await this.activeLessons?.refreshReviewOwner(problem.lessonId);
+      problem = this.reviewProblem({
+        lessonId: problem.lessonId,
+        problemId: problem.id,
+      });
+    }
+    return this.problemOcr.review(problem);
+  }
+
+  async editProblemOcr(input: EditProblemOcrInput): Promise<ProblemContext> {
+    if (
+      typeof input?.lessonId !== 'string' ||
+      !input.lessonId ||
+      typeof input.problemId !== 'string' ||
+      !input.problemId ||
+      typeof input.revision !== 'string' ||
+      !input.revision
+    )
+      throw new Error('无效的题面修订请求。');
+    await this.activeLessons?.refreshReviewOwner(input.lessonId);
+    return this.problemOcr.review(this.reviewProblem(input), input);
+  }
+
+  private reviewProblem(input: { problemId: string; lessonId?: string }) {
+    if (input.lessonId === undefined)
+      return this.problems.getProblem(input.problemId);
+    const problem = this.problems
+      .listProblems(input.lessonId)
+      .find(
+        (item) =>
+          item.id === input.problemId && item.lessonId === input.lessonId,
+      );
+    if (!problem) throw new Error('当前课堂中未找到该题目。');
+    return problem;
   }
 
   private enqueueOcr(lessonId: string, retryFailures = false): void {
@@ -631,7 +668,9 @@ class BaselineFacade implements YuketangFacade {
       });
     }
     if (this.activeLessons) {
-      return this.withLog(
+      let release: (() => void) | undefined;
+      let checkOwner: (() => void) | undefined;
+      const submit = () => this.withLog(
         'answer',
         input.confirmedBy === 'agent' ? 'Agent 答案已提交。' : '答案已提交。',
         async () => {
@@ -649,6 +688,21 @@ class BaselineFacade implements YuketangFacade {
           }
           if (proposal && proposal.status !== 'ready') {
             throw new Error('失败的 AI 建议不能用于提交。');
+          }
+          if (proposal) {
+            const question = this.problemOcr.review(this.reviewProblem(input));
+            if (
+              proposal.ocrRevision !== undefined
+                ? question.ocrRevision !== proposal.ocrRevision
+                : this.problemOcr.reviews.wasEdited(question)
+            )
+              throw new Error('AI 建议对应的题面已变化，请重新分析。');
+            release = this.problemOcr.reviews.beginSubmission(question);
+            const scope = this.activeLessons!.reviewScope(question.lessonId);
+            checkOwner = () => {
+              if (this.activeLessons!.reviewScope(question.lessonId) !== scope)
+                throw new Error('账号已变化，请刷新课堂后重新分析。');
+            };
           }
           if (proposal && !input.confirmedBy) {
             throw new Error('采用 AI 建议提交时必须明确确认主体。');
@@ -693,6 +747,11 @@ class BaselineFacade implements YuketangFacade {
           ...(input.confirmedBy ? { confirmedBy: input.confirmedBy } : {}),
         },
       );
+      const sessions = this.activeClient?.sessions;
+      const result = input.proposalId && sessions?.withHeaderCheck
+        ? sessions.withHeaderCheck(() => checkOwner?.(), submit)
+        : submit();
+      return result.finally(() => release?.());
     }
     throw new YuketangError({
       code: ErrorCode.NotImplemented,
@@ -791,6 +850,8 @@ export class BackendRuntime {
     );
     this.problemOcr = new ProblemOcrService({
       storage: this.dataStore,
+      ownerScope: (id) => this.activeLessons?.reviewScope(id),
+      refreshOwner: (id) => this.activeLessons?.refreshReviewOwner(id),
       autoEnabled: async () =>
         (await this.dataStore.getSettings()).autoQuestionOcr,
       recipe: () => ai.ocrRecipe(),

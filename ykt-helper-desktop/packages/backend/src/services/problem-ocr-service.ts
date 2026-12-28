@@ -2,12 +2,17 @@ import { createHash } from 'node:crypto';
 import { ProblemType } from '@ykt/contracts';
 import { parseOcrQuestion } from './ocr-question.js';
 import type {
+  EditProblemOcrInput,
   GeneratedTextResult,
   Presentation,
   ProblemContext,
   ProblemOcr,
 } from '@ykt/contracts';
 import type { AppDataStore } from '@ykt/storage';
+import { OcrReviews } from './ocr-review.js';
+import { OcrContentCache, usableOcr } from './ocr-content-cache.js';
+
+export { usableOcr };
 
 export interface OcrRecipe {
   profileId: string;
@@ -19,6 +24,7 @@ interface Task {
   expiresAt?: number;
   key: string;
   imageUrl: string;
+  imageDigest?: string;
   recipe: OcrRecipe;
   view: ProblemOcr;
   promise: Promise<string | null>;
@@ -34,6 +40,8 @@ interface Dependencies {
   autoEnabled?(): Promise<boolean>;
   recipe(): Promise<OcrRecipe | 'unsupported' | null>;
   image(problem: ProblemContext): string | null;
+  ownerScope?(lessonId: string): string | undefined;
+  refreshOwner?(lessonId: string): Promise<void> | undefined;
   recognize(
     image: string,
     signal: AbortSignal,
@@ -42,20 +50,18 @@ interface Dependencies {
   prepareImage?(url: string, signal: AbortSignal): Promise<string>;
 }
 
-export function usableOcr(text: string) {
-  return /[\p{L}\p{N}]/u.test(
-    text.replace(/无法辨认|无法识别|未识别到文字/gu, ''),
-  );
-}
-
 export class ProblemOcrService {
+  readonly reviews = new OcrReviews();
   readonly #tasks = new Map<string, Task>();
   readonly #bindings = new Map<string, Binding>();
   readonly #queue: Task[] = [];
   readonly #controllers = new Set<AbortController>();
   #running = true;
   #active = 0;
-  constructor(private readonly deps: Dependencies) {}
+  readonly #content: OcrContentCache;
+  constructor(private readonly deps: Dependencies) {
+    this.#content = new OcrContentCache(deps.storage);
+  }
 
   async enqueuePresentation(
     presentation: Presentation,
@@ -78,6 +84,23 @@ export class ProblemOcrService {
         );
       }
     }
+  }
+
+  refreshOwner(problem: ProblemContext) {
+    return this.deps.refreshOwner?.(problem.lessonId);
+  }
+
+  review(problem: ProblemContext, edit?: EditProblemOcrInput): ProblemContext {
+    const ocr = this.peek(problem);
+    return this.reviews.view(
+      ocr ? { ...problem, ocr } : problem,
+      stableImage(this.deps.image(problem) ?? ''),
+      this.deps.ownerScope?.(problem.lessonId),
+      edit,
+      ocr?.status === 'ready'
+        ? this.#bindings.get(problem.id)?.task.imageDigest
+        : undefined,
+    );
   }
 
   peek(problem: ProblemContext): ProblemOcr | undefined {
@@ -179,6 +202,10 @@ export class ProblemOcrService {
     if (!imageUrl) return null;
     const recipe = await this.deps.recipe();
     if (!this.#running) return null;
+    // The same slide can be replaced while the profile is loading.
+    const currentUrl = this.deps.image(problem);
+    if (!currentUrl || stableImage(currentUrl) !== stableImage(imageUrl))
+      return null;
     const fingerprint = this.fingerprint(problem);
     if (!recipe || recipe === 'unsupported') {
       const view: ProblemOcr = {
@@ -233,6 +260,9 @@ export class ProblemOcrService {
       task.imageUrl = imageUrl; // Refresh expiring signed image links before download.
     }
     this.#bindings.set(problem.id, { key, fingerprint, task });
+    // A signature can also rotate during the lookup, even for a new task.
+    if (currentUrl !== imageUrl && task.view.status === 'queued')
+      task.imageUrl = currentUrl;
     if (priority) task.requested = true;
     if (priority && task.view.status === 'queued') {
       const index = this.#queue.indexOf(task);
@@ -275,7 +305,12 @@ export class ProblemOcrService {
       if (cached && expiresAt > Date.now()) {
         const value = cached.value as Partial<
           Pick<OcrRecipe, 'model' | 'profileId'>
-        > & { text?: unknown };
+        > & { text?: unknown; imageDigest?: unknown };
+        if (
+          typeof value?.imageDigest === 'string' &&
+          /^[a-f0-9]{64}$/.test(value.imageDigest)
+        )
+          task.imageDigest = value.imageDigest;
         if (
           value?.model === task.recipe.model &&
           value.profileId === task.recipe.profileId &&
@@ -289,6 +324,12 @@ export class ProblemOcrService {
           ? await this.deps.prepareImage(task.imageUrl, signal)
           : task.imageUrl;
         if (signal.aborted || !this.#running) throw new Error('OCR 已停止。');
+        const hit = await this.#content.lookup(image, task);
+        signal.throwIfAborted();
+        if (hit?.text) {
+          await this.#content.save(task, hit.text, hit.expiresAt);
+          return this.complete(task, hit.text, hit.expiresAt);
+        }
         // The user may have disabled background OCR while this task was queued.
         if (
           this.deps.autoEnabled &&
@@ -314,26 +355,9 @@ export class ProblemOcrService {
         if (!usableOcr(text)) throw new Error('OCR 没有识别到文字。');
         if (!this.#running || signal.aborted) throw new Error('OCR 已停止。');
         expiresAt = Date.now() + 7 * 86400_000;
-        await this.deps.storage.putDocument({
-          key: task.key,
-          kind: 'courseware',
-          value: { text, profileId: result.profileId, model: result.model },
-          updatedAt: new Date().toISOString(),
-          expiresAt: new Date(expiresAt).toISOString(),
-        });
+        await this.#content.save(task, text, expiresAt, hit?.key);
       }
-      if (!this.#running) {
-        task.resolve(null);
-        return;
-      }
-      task.expiresAt = expiresAt;
-      task.view = {
-        status: 'ready',
-        text,
-        message: '已自动识别，AI 分析使用此题干及选项文字。',
-      };
-      task.resolve(text);
-      await this.log('info', '题目页自动 OCR 完成。', task);
+      await this.complete(task, text, expiresAt);
     } catch (error) {
       task.view = {
         status: 'failed',
@@ -345,6 +369,21 @@ export class ProblemOcrService {
     } finally {
       this.#controllers.delete(controller);
     }
+  }
+
+  private async complete(task: Task, text: string, expiresAt: number) {
+    if (!this.#running) {
+      task.resolve(null);
+      return;
+    }
+    task.expiresAt = expiresAt;
+    task.view = {
+      status: 'ready',
+      text,
+      message: '已自动识别，AI 分析使用此题干及选项文字。',
+    };
+    task.resolve(text);
+    await this.log('info', '题目页自动 OCR 完成。', task);
   }
 
   private async log(
@@ -374,8 +413,18 @@ export class ProblemOcrService {
 function stableImage(value: string): string {
   try {
     const url = new URL(value);
-    for (const key of [...url.searchParams.keys()]) {
-      if (/^(token|e|expires|signature|authorization)$/i.test(key))
+    const keys = [...url.searchParams.keys()];
+    const signed = keys.some((k) =>
+      /^(token|signature|authorization)$/i.test(k),
+    );
+    // x-oss-process and ordinary query parameters may change the actual image.
+    for (const key of keys) {
+      if (
+        (signed && /^e$/i.test(key)) ||
+        /^(?:expires|signature|token|authorization|auth_key|ossaccesskeyid|x-(?:oss|amz)-(?:algorithm|date|credential|expires|signature|signature-version|signedheaders|additional-headers|security-token))$/i.test(
+          key,
+        )
+      )
         url.searchParams.delete(key);
     }
     return url.toString();

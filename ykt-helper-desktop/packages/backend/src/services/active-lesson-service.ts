@@ -82,8 +82,56 @@ export class ActiveLessonService {
     );
   }
 
+  readonly #reviewOwners = new Map<
+    BrowserEnvironment,
+    { version: number; owner: string | null; generation: number }
+  >();
+
+  async refreshReviewOwner(lessonId: string): Promise<void> {
+    if (isClassroomSimulationLesson(lessonId)) return;
+    const environment = this.#environments.get(lessonId);
+    if (environment) await this.client.sessions?.refreshIdentity?.(environment);
+  }
+
+  reviewScope(lessonId: string): string | undefined {
+    if (isClassroomSimulationLesson(lessonId)) return undefined;
+    const environment = this.#environments.get(lessonId);
+    if (!environment) return undefined;
+    const { version, owner, generation } = this.#reviewOwner(environment);
+    return JSON.stringify([environment, version, owner, generation]);
+  }
+
+  // An explicit profile refresh can identify the user even without cookie
+  // metadata. A subsequent change in the session supersedes that snapshot.
+  #reviewOwner(environment: BrowserEnvironment, refreshed?: string) {
+    const version = this.client.sessions?.identityVersion?.(environment) ?? 0;
+    const previous = this.#reviewOwners.get(environment);
+    const owner =
+      refreshed ??
+      (previous?.version === version
+        ? previous.owner
+        : (this.client.sessions?.userId?.(environment) ?? null));
+    const generation = previous
+      ? previous.generation + Number(previous.owner !== owner)
+      : 0;
+    const next = { version, owner, generation };
+    this.#reviewOwners.set(environment, next);
+    return next;
+  }
+
   async refreshUser(environment: BrowserEnvironment): Promise<UserProfile> {
-    const activeUser = await this.client.getUser(environment);
+    const sessions = this.client.sessions;
+    const version = () => sessions?.identityVersion?.(environment) ?? 0;
+    let sent = version();
+    const read = () => this.client.getUser(environment);
+    const activeUser = sessions?.withHeaderCheck
+      ? await sessions.withHeaderCheck(() => {
+          sent = version();
+        }, read)
+      : await read();
+    // A late profile response must never rebind reviews to a different session.
+    if (sent !== version()) throw new Error('账号已切换，请重新刷新用户信息。');
+    this.#reviewOwner(environment, activeUser.id);
     const user: UserProfile = {
       environment,
       id: activeUser.id,

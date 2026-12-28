@@ -65,6 +65,7 @@ export interface UpdateAiProfileSelectionInput {
 }
 
 export interface GenerateAnswerProposalInput {
+  readonly ocrRevision?: string;
   readonly lessonId?: string;
   readonly problemId?: string;
   readonly contextId?: string;
@@ -86,6 +87,7 @@ export interface AnswerProposal {
   readonly explanation: string;
   readonly confidence: number | null;
   readonly failureReason: string | null;
+  readonly ocrRevision?: string;
   readonly validationIssues: readonly string[];
   readonly warnings?: readonly string[];
   readonly rawText: string;

@@ -15,6 +15,7 @@ import type {
 import type { BrowserEnvironment, BrowserState } from './browser.js';
 import type {
   AnswerInput,
+  EditProblemOcrInput,
   Lesson,
   Presentation,
   ProblemContext,
@@ -60,6 +61,7 @@ export const IpcChannel = {
   GetClassroomSimulation: 'debug:get-classroom-simulation',
   RunClassroomSimulation: 'debug:run-classroom-simulation',
   GenerateAnswerProposal: 'ai:generate-answer-proposal',
+  EditProblemOcr: 'ai:edit-problem-ocr',
   RecognizeSlide: 'ai:recognize-slide',
   TranslateText: 'ai:translate-text',
   GetUser: 'storage:get-user',
@@ -140,6 +142,7 @@ export interface DesktopApi {
   generateAnswerProposal(
     input: GenerateAnswerProposalInput,
   ): Promise<AnswerProposal>;
+  editProblemOcr(input: EditProblemOcrInput): Promise<ProblemContext>;
   recognizeSlide(input: RecognizeSlideInput): Promise<GeneratedTextResult>;
   translateText(input: TranslateTextInput): Promise<GeneratedTextResult>;
   getUser(environment: BrowserEnvironment): Promise<UserProfile | null>;

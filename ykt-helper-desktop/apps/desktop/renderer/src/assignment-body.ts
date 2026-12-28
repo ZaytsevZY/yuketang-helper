@@ -132,7 +132,7 @@ export function sanitizeAssignmentHtml(
   };
 }
 
-function renderText(text: string, bundle: MathBundle | null): string {
+export function renderText(text: string, bundle: MathBundle | null): string {
   if (!bundle) return escapeHtml(text);
   // Text nodes only. Malformed formulas stay visible; code/encrypted spans skip math.
   const expression =
